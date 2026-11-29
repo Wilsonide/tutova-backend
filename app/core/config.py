@@ -81,9 +81,13 @@ class Settings(BaseSettings):
         if self.EMAIL_PROVIDER.upper() not in {"RESEND", "SMTP"}:
             raise ValueError("EMAIL_PROVIDER must be RESEND or SMTP")
         if self.DB_POOL_SIZE < 1 or self.DB_MAX_OVERFLOW < 0:
-            raise ValueError("Database pool size must be positive and overflow non-negative")
+            raise ValueError(
+                "Database pool size must be positive and overflow non-negative"
+            )
         if self.DB_POOL_TIMEOUT_SECONDS <= 0 or self.DB_POOL_RECYCLE_SECONDS <= 0:
-            raise ValueError("Database pool timeout and recycle values must be positive")
+            raise ValueError(
+                "Database pool timeout and recycle values must be positive"
+            )
         if self.ENVIRONMENT.lower() == "production":
             if self.JWT_SECRET_KEY == "development-only-change-this-secret-key-now":
                 raise ValueError("Set a unique JWT_SECRET_KEY in production")
@@ -94,26 +98,44 @@ class Settings(BaseSettings):
                 raise ValueError("FRONTEND_BASE_URL must use HTTPS in production")
             origins = self.cors_origins
             if not origins or "*" in origins:
-                raise ValueError("CORS_ORIGINS must contain explicit origins in production")
+                raise ValueError(
+                    "CORS_ORIGINS must contain explicit origins in production"
+                )
             if any(not origin.startswith("https://") for origin in origins):
                 raise ValueError("Every production CORS_ORIGINS entry must use HTTPS")
-            if self.EMAIL_PROVIDER.upper() == "RESEND" and (not self.RESEND_API_KEY.strip() or not self.RESEND_FROM_EMAIL.strip()):
-                raise ValueError("RESEND_API_KEY and RESEND_FROM_EMAIL are required in production")
-            if self.EMAIL_PROVIDER.upper() == "SMTP" and (not self.SMTP_HOST.strip() or not self.SMTP_FROM_EMAIL.strip()):
-                raise ValueError("SMTP_HOST and SMTP_FROM_EMAIL are required when EMAIL_PROVIDER=SMTP")
+            if self.EMAIL_PROVIDER.upper() == "RESEND" and (
+                not self.RESEND_API_KEY.strip() or not self.RESEND_FROM_EMAIL.strip()
+            ):
+                raise ValueError(
+                    "RESEND_API_KEY and RESEND_FROM_EMAIL are required in production"
+                )
+            if self.EMAIL_PROVIDER.upper() == "SMTP" and (
+                not self.SMTP_HOST.strip() or not self.SMTP_FROM_EMAIL.strip()
+            ):
+                raise ValueError(
+                    "SMTP_HOST and SMTP_FROM_EMAIL are required when EMAIL_PROVIDER=SMTP"
+                )
             if self.SMTP_USERNAME.strip() and not self.SMTP_PASSWORD:
-                raise ValueError("SMTP_PASSWORD is required when SMTP_USERNAME is configured")
+                raise ValueError(
+                    "SMTP_PASSWORD is required when SMTP_USERNAME is configured"
+                )
             if not 1 <= self.SMTP_PORT <= 65535:
                 raise ValueError("SMTP_PORT must be between 1 and 65535")
             if self.PAYMENT_PROVIDER.upper() == "PAYSTACK":
                 if not self.PAYSTACK_CALLBACK_URL.strip():
-                    raise ValueError("PAYSTACK_CALLBACK_URL is required when Paystack is enabled in production")
+                    raise ValueError(
+                        "PAYSTACK_CALLBACK_URL is required when Paystack is enabled in production"
+                    )
                 callback = urlparse(self.PAYSTACK_CALLBACK_URL.strip())
                 frontend = urlparse(frontend_url)
                 if callback.scheme != "https" or not callback.netloc:
-                    raise ValueError("PAYSTACK_CALLBACK_URL must be an absolute HTTPS URL in production")
+                    raise ValueError(
+                        "PAYSTACK_CALLBACK_URL must be an absolute HTTPS URL in production"
+                    )
                 if callback.netloc != frontend.netloc:
-                    raise ValueError("PAYSTACK_CALLBACK_URL must use the same host as FRONTEND_BASE_URL")
+                    raise ValueError(
+                        "PAYSTACK_CALLBACK_URL must use the same host as FRONTEND_BASE_URL"
+                    )
         return self
 
     @property
