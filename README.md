@@ -192,3 +192,32 @@ Only admins can initiate a refund using `POST /api/v1/payments/admin/{payment_id
 - Configure the Paystack webhook URL as `/api/v1/payments/webhook` and use the same secret key for signature verification.
 - Payouts are one per paid lesson/payment in this implementation. Platform commission and tutor earning snapshots on the original payment are immutable; refund rows separately record the amount allocated to the tutor and platform.
 - Paystack transaction processing fees are not assumed to be refundable. Check Paystack settlement/balance before initiating live refunds or transfers.
+
+
+## Transactional email (Resend)
+
+Tutova uses Resend for signup confirmation and password-reset messages by default.
+Configure these backend environment variables in the deployment environment (never
+in the Next.js public environment):
+
+```env
+EMAIL_PROVIDER=RESEND
+RESEND_API_KEY=re_...
+RESEND_FROM_EMAIL=Tutova No Reply <no-reply@contact.tutova.ng>
+FRONTEND_BASE_URL=https://your-production-frontend-domain
+```
+
+Verify `tutova.ng` in Resend and publish the SPF and DKIM DNS records Resend
+provides before sending production mail. Add a DMARC policy for the domain as
+well. Keep the Resend API key server-side. `EMAIL_PROVIDER=SMTP` remains
+available as an explicit fallback if SMTP credentials are configured.
+
+After deploying the code, apply the new database migration:
+
+```bash
+alembic upgrade head
+```
+
+The email confirmation link expires after 24 hours and is single-use. Signed-in
+users who have not confirmed their email see a prompt in the application to
+request another confirmation email.

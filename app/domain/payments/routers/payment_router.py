@@ -152,6 +152,25 @@ async def verify_payment_reference(
     return await service.verify_reference(reference, background_tasks)
 
 
+@router.get("/banks")
+async def list_supported_banks(_: CurrentUser):
+    from app.core.config import settings
+    from app.domain.payments.paystack import PaystackProvider, PaystackError
+
+    if settings.PAYMENT_PROVIDER.upper() != "PAYSTACK":
+        raise HTTPException(status_code=503, detail="Bank directory is unavailable.")
+    provider = PaystackProvider(
+        settings.PAYSTACK_SECRET_KEY,
+        base_url=settings.PAYSTACK_BASE_URL,
+        timeout_seconds=settings.PAYSTACK_TIMEOUT_SECONDS,
+    )
+    try:
+        banks = await provider.list_banks()
+    except PaystackError as exc:
+        raise HTTPException(status_code=502, detail="Could not load the bank directory.") from exc
+    return banks
+
+
 # Tutor payout destination. Raw bank account number is sent to Paystack and is not stored by Tutova.
 @router.put("/payout-destination", response_model=PayoutRecipientResponse)
 async def set_payout_destination(

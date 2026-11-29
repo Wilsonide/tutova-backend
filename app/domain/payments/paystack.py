@@ -170,13 +170,50 @@ class PaystackProvider:
             raise ValueError("Webhook event and transaction reference are required")
         return ProviderWebhookEvent(provider_reference=reference, event_type=event_type)
 
+    async def list_banks(self, *, country: str = "nigeria") -> list[dict[str, str]]:
+        headers = {
+            "Authorization": f"Bearer {self._secret_key}",
+            "Accept": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                headers=headers,
+                timeout=self._timeout_seconds,
+                transport=self._transport,
+            ) as client:
+                response = await client.get(
+                    "/bank",
+                    params={"country": country, "perPage": 200, "currency": "NGN"},
+                )
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise PaystackError("Unable to retrieve the bank directory from Paystack.") from exc
+        if response.is_error or not isinstance(payload, dict) or payload.get("status") is not True:
+            raise PaystackError("Paystack could not provide the bank directory.")
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise PaystackError("Paystack returned an invalid bank directory.")
+        banks = []
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("code"), str):
+                banks.append({"name": item["name"], "code": item["code"]})
+        return banks
+
     async def create_transfer_recipient(
-        self, *, name: str, account_number: str, bank_code: str, currency: str = "NGN"
+        self, *, name: str, account_number: str, bank_name: str, currency: str = "NGN"
     ) -> dict[str, str]:
         if not account_number.isdigit() or not 8 <= len(account_number) <= 12:
             raise ValueError("A valid bank account number is required")
-        if not bank_code.strip() or not name.strip():
-            raise ValueError("Account name and bank code are required")
+        if not bank_name.strip() or not name.strip():
+            raise ValueError("Account name and bank name are required")
+        banks = await self.list_banks()
+        selected_bank = next(
+            (bank for bank in banks if bank["name"].casefold() == bank_name.strip().casefold()),
+            None,
+        )
+        if selected_bank is None:
+            raise ValueError("Select a valid bank from the bank directory.")
         data = await self._request(
             "POST",
             "/transferrecipient",
@@ -184,7 +221,7 @@ class PaystackProvider:
                 "type": "nuban",
                 "name": name.strip(),
                 "account_number": account_number,
-                "bank_code": bank_code.strip(),
+                "bank_code": selected_bank["code"],
                 "currency": currency.upper(),
             },
         )

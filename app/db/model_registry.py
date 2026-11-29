@@ -1,3 +1,4 @@
+from app.domain.authentication.models.email_verification_token import EmailVerificationToken
 from app.domain.tutor_background.models.background import Institution, TutorEducation, TutorCertification, TutorWorkHistory, TutorOnboardingDraft
 from app.domain.authentication.models.refresh_session import RefreshSession
 from app.domain.authentication.models.password_reset_token import PasswordResetToken
@@ -45,6 +46,7 @@ __all__ = [
     "PayoutRecipient",
     "TutorPayout",
     "PaymentRefund",
+    "EmailVerificationToken",
     "RefreshSession",
     "PasswordResetToken",
     "Subject",

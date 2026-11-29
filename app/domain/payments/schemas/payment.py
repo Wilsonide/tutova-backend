@@ -58,7 +58,7 @@ from app.domain.payments.models.payout import PayoutStatus, RefundStatus
 class PayoutRecipientCreate(BaseModel):
     account_name: str = Field(min_length=2, max_length=160)
     account_number: str = Field(min_length=8, max_length=12, pattern=r"^\d{8,12}$")
-    bank_code: str = Field(min_length=2, max_length=12)
+    bank_name: str = Field(min_length=2, max_length=120)
 
 
 class PayoutRecipientResponse(BaseModel):

@@ -70,13 +70,15 @@ async def register(
     service = AuthService(db)
 
     try:
-        _, access_token, refresh_token = await service.register(payload)
+        user, access_token, refresh_token = await service.register(payload)
     except AccountConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except AuthenticationError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     set_refresh_cookie(response, refresh_token)
+    # Account creation is committed before the confirmation email is sent.
+    await service.send_email_confirmation(user)
     return TokenResponse(access_token=access_token)
 
 
@@ -137,6 +139,30 @@ async def logout(
     clear_refresh_cookie(response)
 
     return MessageResponse(message="You have been logged out.")
+
+
+@router.post("/verify-email", response_model=MessageResponse)
+async def verify_email(
+    payload: dict,
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    token = payload.get("token") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not 20 <= len(token) <= 256:
+        raise HTTPException(status_code=400, detail="A valid confirmation token is required.")
+    try:
+        await AuthService(db).verify_email(token)
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return MessageResponse(message="Your email address has been confirmed.")
+
+
+@router.post("/resend-verification", response_model=MessageResponse)
+async def resend_verification(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    await AuthService(db).send_email_confirmation(current_user)
+    return MessageResponse(message="If confirmation is still required, a new email will be sent shortly.")
 
 
 @router.get("/me", response_model=UserResponse)

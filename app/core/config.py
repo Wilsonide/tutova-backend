@@ -22,8 +22,8 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False
     COOKIE_SAMESITE: str = "lax"
     CORS_ORIGINS: str = "http://localhost:3000"
-    BOOTSTRAP_ADMIN_EMAIL: str = "ich@gmail.com"
-    BOOTSTRAP_ADMIN_PASSWORD: str = "@Abudon2026!!"
+    BOOTSTRAP_ADMIN_EMAIL: str = ""
+    BOOTSTRAP_ADMIN_PASSWORD: str = ""
     CURRENT_NDA_VERSION: str = "v1"
     REQUIRED_TUTOR_VERIFICATION_TYPES: str = "IDENTITY,QUALIFICATION"
     PLATFORM_FEE_BPS: int = 0
@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     CLOUDINARY_IDENTITY_DOCUMENT_MAX_SIZE: int = 10 * 1024 * 1024
     CLOUDINARY_IDENTITY_DOCUMENT_URL_TTL_SECONDS: int = 300
     FRONTEND_BASE_URL: str = "http://localhost:3000"
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = "Tutova No Reply <no-reply@contact.tutova.ng>"
+    EMAIL_PROVIDER: str = "RESEND"
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
     SMTP_USERNAME: str = ""
@@ -75,6 +78,8 @@ class Settings(BaseSettings):
             raise ValueError("PAYSTACK_TIMEOUT_SECONDS must be positive")
         if self.PASSWORD_RESET_TOKEN_MINUTES <= 0:
             raise ValueError("PASSWORD_RESET_TOKEN_MINUTES must be positive")
+        if self.EMAIL_PROVIDER.upper() not in {"RESEND", "SMTP"}:
+            raise ValueError("EMAIL_PROVIDER must be RESEND or SMTP")
         if self.DB_POOL_SIZE < 1 or self.DB_MAX_OVERFLOW < 0:
             raise ValueError("Database pool size must be positive and overflow non-negative")
         if self.DB_POOL_TIMEOUT_SECONDS <= 0 or self.DB_POOL_RECYCLE_SECONDS <= 0:
@@ -92,8 +97,10 @@ class Settings(BaseSettings):
                 raise ValueError("CORS_ORIGINS must contain explicit origins in production")
             if any(not origin.startswith("https://") for origin in origins):
                 raise ValueError("Every production CORS_ORIGINS entry must use HTTPS")
-            if not self.SMTP_HOST.strip() or not self.SMTP_FROM_EMAIL.strip():
-                raise ValueError("SMTP_HOST and SMTP_FROM_EMAIL are required in production")
+            if self.EMAIL_PROVIDER.upper() == "RESEND" and (not self.RESEND_API_KEY.strip() or not self.RESEND_FROM_EMAIL.strip()):
+                raise ValueError("RESEND_API_KEY and RESEND_FROM_EMAIL are required in production")
+            if self.EMAIL_PROVIDER.upper() == "SMTP" and (not self.SMTP_HOST.strip() or not self.SMTP_FROM_EMAIL.strip()):
+                raise ValueError("SMTP_HOST and SMTP_FROM_EMAIL are required when EMAIL_PROVIDER=SMTP")
             if self.SMTP_USERNAME.strip() and not self.SMTP_PASSWORD:
                 raise ValueError("SMTP_PASSWORD is required when SMTP_USERNAME is configured")
             if not 1 <= self.SMTP_PORT <= 65535:

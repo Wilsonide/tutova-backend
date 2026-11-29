@@ -829,7 +829,7 @@ class PaymentService:
         return responses
 
     async def save_payout_recipient(
-        self, user: User, *, account_name: str, account_number: str, bank_code: str
+        self, user: User, *, account_name: str, account_number: str, bank_name: str
     ):
         from app.domain.payments.models.payout import PayoutRecipient
 
@@ -843,7 +843,7 @@ class PaymentService:
             details = await provider.create_transfer_recipient(
                 name=account_name,
                 account_number=account_number,
-                bank_code=bank_code,
+                bank_name=bank_name,
                 currency="NGN",
             )
         except (PaystackError, ValueError) as exc:

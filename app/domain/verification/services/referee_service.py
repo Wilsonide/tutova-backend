@@ -1,10 +1,8 @@
 import asyncio
 import hashlib
 import secrets
-import smtplib
 import uuid
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
@@ -63,12 +61,11 @@ class RefereeService:
         tutor_name: str,
         link: str,
     ) -> None:
-        message = EmailMessage()
-        message["Subject"] = f"Reference Request for {tutor_name} – Tutova"
-        message["From"] = settings.SMTP_FROM_EMAIL
-        message["To"] = recipient
+        # Referee invitations use the same Resend/SMTP adapter and standard
+        # support footer as every other Tutova transactional email.
+        from app.core.email_service import _send_email
 
-        message.set_content(
+        text_content = (
             f"Hello {referee_name},\n\n"
             f"{tutor_name} has applied to become a tutor on Tutova "
             "and listed you as one of their referees.\n\n"
@@ -76,40 +73,32 @@ class RefereeService:
             "community, we verify every tutor before they begin teaching. "
             "We would appreciate a few minutes of your time to confirm your "
             f"relationship with {tutor_name} and complete a brief reference check.\n\n"
-            "Please click the secure link below to review and submit your response:\n"
+            "Please use the secure link below to review and submit your response:\n"
             f"{link}\n\n"
             "For your security, this link is private and will expire in "
             "7 days. If you were not expecting this request or do not know "
             "the applicant, you may safely ignore this email.\n\n"
             "Thank you for helping us keep learning safe for every child.\n\n"
-            "Warm regards,\n\n"
             "The Tutova Safeguarding Team"
         )
-
-        with smtplib.SMTP(
-            settings.SMTP_HOST,
-            settings.SMTP_PORT,
-            timeout=20,
-        ) as smtp:
-            if settings.SMTP_USE_TLS:
-                smtp.starttls()
-
-            if settings.SMTP_USERNAME:
-                smtp.login(
-                    settings.SMTP_USERNAME,
-                    settings.SMTP_PASSWORD,
-                )
-
-            smtp.send_message(message)
+        _send_email(
+            recipient,
+            f"Reference Request for {tutor_name} – Tutova",
+            text_content,
+        )
 
     async def invite(
         self, tutor: User, payload: TutorRefereeInviteRequest
     ) -> list[TutorRefereeResponse]:
         self._require_tutor(tutor)
-        if not all((settings.SMTP_HOST, settings.SMTP_FROM_EMAIL)):
+        if settings.EMAIL_PROVIDER.upper() == "RESEND":
+            configured = bool(settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip())
+        else:
+            configured = bool(settings.SMTP_HOST.strip() and settings.SMTP_FROM_EMAIL.strip())
+        if not configured:
             raise HTTPException(
                 status_code=503,
-                detail="Referee email delivery is not configured. Set SMTP_HOST and SMTP_FROM_EMAIL before sending invitations.",
+                detail="Referee email delivery is not configured. Check the selected email provider and its sender credentials.",
             )
 
         existing = await self.repository.list_for_tutor(tutor.id)
@@ -236,10 +225,14 @@ class RefereeService:
         a new invitation row is created and linked to the historical row.
         """
         self._require_tutor(tutor)
-        if not all((settings.SMTP_HOST, settings.SMTP_FROM_EMAIL)):
+        if settings.EMAIL_PROVIDER.upper() == "RESEND":
+            configured = bool(settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip())
+        else:
+            configured = bool(settings.SMTP_HOST.strip() and settings.SMTP_FROM_EMAIL.strip())
+        if not configured:
             raise HTTPException(
                 status_code=503,
-                detail="Referee email delivery is not configured. Set SMTP_HOST and SMTP_FROM_EMAIL before sending invitations.",
+                detail="Referee email delivery is not configured. Check the selected email provider and its sender credentials.",
             )
 
         referee = await self.repository.get_for_tutor(referee_id, tutor.id)

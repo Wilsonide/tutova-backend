@@ -1,46 +1,172 @@
 """Transactional email helpers used by background tasks.
 
-Email delivery is deliberately kept outside database transactions. The
-calling service schedules these synchronous functions with FastAPI
-BackgroundTasks only after the relevant database commit succeeds.
+All transactional messages use one branded HTML shell with an inline Tutova
+logo and a consistent support footer. Email delivery stays outside database
+transactions.
 """
 from __future__ import annotations
 
+import base64
+import html
 import logging
 import smtplib
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
+from pathlib import Path
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+SUPPORT_EMAIL = "hello@tutova.ng"
+LOGO_CID = "tutova-logo"
+LOGO_PATH = Path(__file__).resolve().parents[1] / "assets" / "tutova-logo.png"
+
+TEXT_EMAIL_FOOTER = (
+    "\\n\\n---\\n"
+    "This is an automated message from Tutova. Please do not reply to this email.\\n"
+    f"For support or complaints, reach us at {SUPPORT_EMAIL}.\\n\\n"
+    "The Tutova Team"
+)
+HTML_EMAIL_FOOTER = (
+    '<hr style="border:0;border-top:1px solid #e5eaf0;margin:24px 0">'
+    '<p style="font-size:13px;line-height:1.6;color:#64748b;margin:0">'
+    '<strong>This is an automated message from Tutova. Please do not reply to this email.</strong><br>'
+    'For support or complaints, reach us at '
+    f'<a href="mailto:{SUPPORT_EMAIL}" style="color:#1769D2;text-decoration:none">{SUPPORT_EMAIL}</a>.'
+    '</p><p style="font-size:13px;color:#64748b;margin:14px 0 0">The Tutova Team</p>'
+)
 LAGOS_TZ = timezone(timedelta(hours=1), name="WAT")
 
 
-def _send_email(recipient: str, subject: str, body: str) -> None:
-    if not recipient or not settings.SMTP_HOST or not settings.SMTP_FROM_EMAIL:
-        logger.warning("Tutova transactional email skipped: SMTP is not configured.")
+def _load_logo() -> bytes | None:
+    try:
+        return LOGO_PATH.read_bytes()
+    except OSError:
+        logger.warning("Tutova email logo is missing at %s.", LOGO_PATH)
+        return None
+
+
+def _html_email_document(content: str) -> str:
+    """Wrap feature-specific HTML in the shared, mobile-friendly Tutova shell."""
+    logo_markup = (
+        f'<img src="cid:{LOGO_CID}" width="76" alt="Tutova" '
+        'style="display:block;width:76px;height:auto;max-width:100%;margin:0 auto 8px">'
+        if LOGO_PATH.is_file()
+        else '<div style="font-size:30px;font-weight:700;letter-spacing:-1px;color:#fff">tutova<span style="color:#00A99A">.</span></div>'
+    )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+        '<body style="margin:0;padding:24px 12px;background:#F7F9FC;'
+        'font-family:Arial,Helvetica,sans-serif;color:#263445">'
+        '<div style="max-width:600px;margin:0 auto;background:#fff;border:1px solid #e8edf4;'
+        'border-radius:12px;overflow:hidden">'
+        '<div style="background:#102A56;padding:22px 20px;text-align:center">'
+        f'{logo_markup}'
+        '<div style="font-size:22px;font-weight:700;letter-spacing:-.5px;color:#fff">'
+        'tutova<span style="color:#00A99A">.</span></div>'
+        '</div>'
+        f'<div style="padding:28px 26px;line-height:1.65;font-size:15px">{content}</div>'
+        '</div></body></html>'
+    )
+
+
+def _send_email(recipient: str, subject: str, body: str, html_body: str | None = None) -> None:
+    if not recipient:
         return
 
-    message = EmailMessage()
-    message["Subject"] = subject
-    message["From"] = settings.SMTP_FROM_EMAIL
-    message["To"] = recipient
-    message.set_content(body)
+    body = body.rstrip() + TEXT_EMAIL_FOOTER
+    if html_body:
+        lower_html = html_body.lower()
+        if "</body>" in lower_html:
+            closing_body = lower_html.rfind("</body>")
+            html_body = html_body[:closing_body] + HTML_EMAIL_FOOTER + html_body[closing_body:]
+        else:
+            html_body += HTML_EMAIL_FOOTER
+        # Existing feature templates become content inside the shared branded shell.
+        # If a complete document was supplied, extract its body content first.
+        lower_html = html_body.lower()
+        body_start = lower_html.find("<body")
+        if body_start >= 0:
+            open_end = lower_html.find(">", body_start)
+            close_start = lower_html.rfind("</body>")
+            if open_end >= 0 and close_start > open_end:
+                html_body = html_body[open_end + 1:close_start]
+    else:
+        message_body = body[:-len(TEXT_EMAIL_FOOTER)] if body.endswith(TEXT_EMAIL_FOOTER) else body
+        escaped = html.escape(message_body).replace("\\n", "<br>")
+        html_body = (
+            f'<p style="margin:0;white-space:normal">{escaped}</p>'
+            + HTML_EMAIL_FOOTER
+        )
+
+    html_body = _html_email_document(html_body)
+    logo_bytes = _load_logo()
 
     try:
-        with smtplib.SMTP(
-            settings.SMTP_HOST,
-            settings.SMTP_PORT,
-            timeout=10,
-        ) as smtp:
+        if settings.EMAIL_PROVIDER.upper() == "RESEND":
+            if not settings.RESEND_API_KEY.strip():
+                logger.warning("Tutova email skipped: Resend is not configured.")
+                return
+            import httpx
+
+            payload = {
+                "from": settings.RESEND_FROM_EMAIL,
+                "to": [recipient],
+                "subject": subject,
+                "text": body,
+                "html": html_body,
+            }
+            if logo_bytes:
+                payload["attachments"] = [{
+                    "filename": "tutova-logo.png",
+                    "content": base64.b64encode(logo_bytes).decode("ascii"),
+                    "content_type": "image/png",
+                    "content_id": LOGO_CID,
+                }]
+            response = httpx.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=12.0,
+            )
+            if response.is_error:
+                logger.error(
+                    "Resend rejected a Tutova email (HTTP %s): %s",
+                    response.status_code,
+                    response.text[:1000],
+                )
+                return
+            return
+
+        if not settings.SMTP_HOST or not settings.SMTP_FROM_EMAIL:
+            logger.warning("Tutova transactional email skipped: SMTP is not configured.")
+            return
+        message = EmailMessage()
+        message["Subject"] = subject
+        message["From"] = settings.SMTP_FROM_EMAIL
+        message["To"] = recipient
+        message.set_content(body)
+        html_part = message.add_alternative(html_body, subtype="html")
+        if logo_bytes:
+            html_part.add_related(
+                logo_bytes,
+                maintype="image",
+                subtype="png",
+                cid=f"<{LOGO_CID}>",
+                filename="tutova-logo.png",
+            )
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as smtp:
             if settings.SMTP_USE_TLS:
                 smtp.starttls()
             if settings.SMTP_USERNAME:
                 smtp.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
             smtp.send_message(message)
     except Exception:
-        # Email failures must not roll back a completed booking/request action.
+        # Email delivery is best-effort and must not roll back committed work.
         logger.exception("Unable to deliver Tutova transactional email.")
 
 
@@ -65,14 +191,14 @@ def send_booking_created_to_tutor(
         recipient,
         "A learner has booked a lesson on Tutova",
         (
-            f"Hello,\n\n{learner_name} has completed payment and submitted a "
-            "lesson booking for your review.\n\n"
-            f"Requested lesson: {_format_lagos_time(start_at)}\n"
-            f"Duration: {duration_minutes} minutes\n"
-            f"Booking reference: {booking_id}\n\n"
-            f"Sign in to review this booking: {_frontend_url('/lessons')}\n\n"
-            "Please review the request and accept or decline it from your Tutova "
-            "workspace.\n\nThe Tutova Team"
+            f"Hello,\\n\\n{learner_name} has completed payment and submitted a "
+            "lesson booking for your review.\\n\\n"
+            f"Requested lesson: {_format_lagos_time(start_at)}\\n"
+            f"Duration: {duration_minutes} minutes\\n"
+            f"Booking reference: {booking_id}\\n\\n"
+            f"Sign in to review this booking: {_frontend_url('/lessons')}\\n\\n"
+            "Please review the request and accept or decline it from your Tutova account.\\n\\n"
+            "The Tutova Team"
         ),
     )
 
@@ -88,13 +214,13 @@ def send_booking_confirmation_to_learner(
         recipient,
         "Your Tutova booking request has been submitted",
         (
-            f"Hello,\n\nYour payment has been verified and your booking request "
+            f"Hello,\\n\\nYour payment has been verified and your booking request "
             f"has been sent to {tutor_name}. The tutor still needs to review and "
-            "respond to the booking.\n\n"
-            f"Requested lesson: {_format_lagos_time(start_at)}\n"
-            f"Duration: {duration_minutes} minutes\n"
-            f"Booking reference: {booking_id}\n\n"
-            f"Track the booking in your Tutova workspace: {_frontend_url('/lessons')}\n\n"
+            "respond to the booking.\\n\\n"
+            f"Requested lesson: {_format_lagos_time(start_at)}\\n"
+            f"Duration: {duration_minutes} minutes\\n"
+            f"Booking reference: {booking_id}\\n\\n"
+            f"Track the booking in your Tutova account: {_frontend_url('/lessons')}\\n\\n"
             "The Tutova Team"
         ),
     )
@@ -117,11 +243,11 @@ def send_tutor_request_response_to_learner(
         recipient,
         subject,
         (
-            f"Hello,\n\n{tutor_name} "
+            f"Hello,\\n\\n{tutor_name} "
             f"{'has responded positively to' if accepted else 'is unable to accept'} "
-            f"your tutoring request.\n\n{message}\n\n"
-            f"Request reference: {request_id}\n"
-            f"Review the update in your Tutova workspace: {_frontend_url('/requests')}\n\n"
+            f"your tutoring request.\\n\\n{message}\\n\\n"
+            f"Request reference: {request_id}\\n"
+            f"Review the update in your Tutova account: {_frontend_url('/requests')}\\n\\n"
             "The Tutova Team"
         ),
     )
@@ -143,11 +269,11 @@ def send_tutor_booking_response_to_learner(
             else "Your tutor declined your Tutova booking"
         ),
         (
-            f"Hello,\n\n{tutor_name} "
-            f"{'has accepted' if accepted else 'has declined'} your lesson booking.\n\n"
-            f"Requested lesson: {_format_lagos_time(start_at)}\n"
-            f"Booking reference: {booking_id}\n\n"
-            f"View the booking in your Tutova workspace: {_frontend_url('/lessons')}\n\n"
+            f"Hello,\\n\\n{tutor_name} "
+            f"{'has accepted' if accepted else 'has declined'} your lesson booking.\\n\\n"
+            f"Requested lesson: {_format_lagos_time(start_at)}\\n"
+            f"Booking reference: {booking_id}\\n\\n"
+            f"View the booking in your Tutova account: {_frontend_url('/lessons')}\\n\\n"
             "The Tutova Team"
         ),
     )
