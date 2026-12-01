@@ -128,10 +128,19 @@ class RefereeReferenceForm(BaseModel):
 
 
 class RefereeInput(BaseModel):
+    title: str = Field(min_length=2, max_length=40)
     full_name: str = Field(min_length=2, max_length=160)
     email: EmailStr
     job_title: str = Field(min_length=2, max_length=160)
     relationship_to_tutor: str = Field(min_length=2, max_length=100)
+
+    @field_validator("title", "full_name", "job_title", "relationship_to_tutor")
+    @classmethod
+    def strip_referee_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("This referee field is required.")
+        return value
 
 
 class TutorRefereeEmailUpdateRequest(BaseModel):
@@ -154,6 +163,7 @@ class TutorRefereeResponse(BaseModel):
 
     id: uuid.UUID
     supersedes_referee_id: uuid.UUID | None = None
+    title: str = "Mr/Ms"
     full_name: str
     email: EmailStr
     job_title: str

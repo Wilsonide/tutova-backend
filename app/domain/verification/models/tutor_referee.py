@@ -43,6 +43,7 @@ class TutorReferee(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=True,
         index=True,
     )
+    title: Mapped[str] = mapped_column(String(40), nullable=False, default="Mr/Ms")
     full_name: Mapped[str] = mapped_column(String(160), nullable=False)
     email: Mapped[str] = mapped_column(String(320), nullable=False)
     job_title: Mapped[str] = mapped_column(String(160), nullable=False)

@@ -2,12 +2,13 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import BackgroundTasks, HTTPException
-from sqlalchemy import select
+from sqlalchemy import cast, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.domain.authentication.models.user import User, UserRole, UserStatus
 from app.core.email_service import send_tutor_request_response_to_learner
+from app.domain.authentication.models.user import User, UserRole, UserStatus
 from app.domain.learners.models.learner_profile import LearnerProfile
 from app.domain.locations.models.location import Location
 from app.domain.notifications.models.notification import NotificationType
@@ -384,12 +385,16 @@ class TutoringRequestService:
                 ),
             )
 
-            admin_users = list((await self.db.scalars(
-                select(User).where(
-                    User.role.in_([UserRole.ADMIN, UserRole.SUPER_ADMIN]),
-                    User.status == UserStatus.ACTIVE,
-                )
-            )).all())
+            admin_users = list(
+                (
+                    await self.db.scalars(
+                        select(User).where(
+                            User.role.in_([UserRole.ADMIN, UserRole.SUPER_ADMIN]),
+                            User.status == UserStatus.ACTIVE,
+                        )
+                    )
+                ).all()
+            )
             notifications = NotificationService(self.db)
             for admin_user in admin_users:
                 await notifications.create(
@@ -410,11 +415,19 @@ class TutoringRequestService:
             raise
 
     async def list_admin_requests(self) -> list[TutoringRequest]:
-        return list((await self.db.scalars(
-            select(TutoringRequest)
-            .options(selectinload(TutoringRequest.requester), selectinload(TutoringRequest.subject), selectinload(TutoringRequest.location))
-            .order_by(TutoringRequest.created_at.desc())
-        )).all())
+        return list(
+            (
+                await self.db.scalars(
+                    select(TutoringRequest)
+                    .options(
+                        selectinload(TutoringRequest.requester),
+                        selectinload(TutoringRequest.subject),
+                        selectinload(TutoringRequest.location),
+                    )
+                    .order_by(TutoringRequest.created_at.desc())
+                )
+            ).all()
+        )
 
     async def list_my_requests(
         self,
@@ -438,11 +451,15 @@ class TutoringRequestService:
             for request in requests
             if request.selected_tutor_id is not None
         }
-        response_by_pair: dict[tuple[uuid.UUID, uuid.UUID], TutorRequestResponseModel] = {}
+        response_by_pair: dict[
+            tuple[uuid.UUID, uuid.UUID], TutorRequestResponseModel
+        ] = {}
         if selected_request_ids and selected_tutor_ids:
             response_models = await self.db.scalars(
                 select(TutorRequestResponseModel).where(
-                    TutorRequestResponseModel.tutoring_request_id.in_(selected_request_ids),
+                    TutorRequestResponseModel.tutoring_request_id.in_(
+                        selected_request_ids
+                    ),
                     TutorRequestResponseModel.tutor_profile_id.in_(selected_tutor_ids),
                 )
             )
@@ -589,8 +606,10 @@ class TutoringRequestService:
 
                 if mode in {TutoringMode.IN_PERSON.value, TutoringMode.HYBRID.value}:
                     if request.location_id not in location_match_cache:
-                        location_match_cache[request.location_id] = (
-                            await self._tutor_serves_location(tutor, request.location_id)
+                        location_match_cache[
+                            request.location_id
+                        ] = await self._tutor_serves_location(
+                            tutor, request.location_id
                         )
                     if not location_match_cache[request.location_id]:
                         continue
@@ -800,7 +819,8 @@ class TutoringRequestService:
                         (
                             "The tutor is interested. Review their response and select "
                             "a tutor to continue."
-                            if decision == "ACCEPT" and request.selected_tutor_id is None
+                            if decision == "ACCEPT"
+                            and request.selected_tutor_id is None
                             else (
                                 "Your selected tutor accepted your request. You can now "
                                 "continue to the booking arrangement."
@@ -812,7 +832,11 @@ class TutoringRequestService:
                     )
 
             if decision == "ACCEPT":
-                message = ("You have accepted this direct tutoring request." if request.selected_tutor_id is not None else "You have expressed interest. The learner will review your response.")
+                message = (
+                    "You have accepted this direct tutoring request."
+                    if request.selected_tutor_id is not None
+                    else "You have expressed interest. The learner will review your response."
+                )
             elif request.selected_tutor_id is not None:
                 message = (
                     "You have declined this request. It remains directed "
@@ -846,19 +870,34 @@ class TutoringRequestService:
         if request is None:
             raise HTTPException(status_code=404, detail="Tutoring request not found.")
         if request.requester_user_id != user.id:
-            raise HTTPException(status_code=403, detail="You cannot select a tutor for this request.")
-        if request.status != TutoringRequestStatus.OPEN or request.selected_tutor_id is not None:
-            raise HTTPException(status_code=409, detail="This request is no longer accepting tutor selections.")
-        response = await self.db.scalar(select(TutorRequestResponseModel).where(
-            TutorRequestResponseModel.tutoring_request_id == request.id,
-            TutorRequestResponseModel.tutor_profile_id == tutor_profile_id,
-            TutorRequestResponseModel.decision == TutorResponseDecision.ACCEPTED,
-        ))
+            raise HTTPException(
+                status_code=403, detail="You cannot select a tutor for this request."
+            )
+        if (
+            request.status != TutoringRequestStatus.OPEN
+            or request.selected_tutor_id is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This request is no longer accepting tutor selections.",
+            )
+        response = await self.db.scalar(
+            select(TutorRequestResponseModel).where(
+                TutorRequestResponseModel.tutoring_request_id == request.id,
+                TutorRequestResponseModel.tutor_profile_id == tutor_profile_id,
+                TutorRequestResponseModel.decision == TutorResponseDecision.ACCEPTED,
+            )
+        )
         if response is None:
-            raise HTTPException(status_code=422, detail="The selected tutor has not accepted this request.")
+            raise HTTPException(
+                status_code=422,
+                detail="The selected tutor has not accepted this request.",
+            )
         tutor = await self.db.get(TutorProfile, tutor_profile_id)
         if tutor is None:
-            raise HTTPException(status_code=404, detail="Selected tutor profile not found.")
+            raise HTTPException(
+                status_code=404, detail="Selected tutor profile not found."
+            )
         request.selected_tutor_id = tutor.id
         request.assigned_tutor_id = tutor.id
         request.status = TutoringRequestStatus.ACCEPTED
@@ -869,7 +908,10 @@ class TutoringRequestService:
             notification_type=NotificationType.TUTOR_ACCEPTED_REQUEST,
             title="You have been selected for the tutoring request",
             message="The learner selected you. You can now proceed with the booking arrangement.",
-            data={"tutoring_request_id": str(request.id), "tutor_profile_id": str(tutor.id)},
+            data={
+                "tutoring_request_id": str(request.id),
+                "tutor_profile_id": str(tutor.id),
+            },
         )
         other_tutor_user_ids = await self.db.scalars(
             select(TutorProfile.user_id)
@@ -889,7 +931,10 @@ class TutoringRequestService:
                 notification_type=NotificationType.NEW_MATCHING_REQUEST,
                 title="Tutoring opportunity has been taken",
                 message="The learner selected another tutor for this request. Thank you for your interest.",
-                data={"tutoring_request_id": str(request.id), "selected_tutor_profile_id": str(tutor.id)},
+                data={
+                    "tutoring_request_id": str(request.id),
+                    "selected_tutor_profile_id": str(tutor.id),
+                },
             )
         await self.requests.commit()
         await self.db.refresh(request)
@@ -924,18 +969,19 @@ class TutoringRequestService:
         else:
             query = query.where(
                 TutorProfile.subjects.any(Subject.id == request.subject_id),
-                TutorProfile.tutoring_modes.contains([mode]),
+                cast(TutorProfile.tutoring_modes, JSONB).contains([mode]),
             )
             if mode in {TutoringMode.IN_PERSON.value, TutoringMode.HYBRID.value}:
-                ancestor_ids = await self._get_location_ancestor_ids(
-                    request.location_id
-                ) if request.location_id is not None else set()
+                ancestor_ids = (
+                    await self._get_location_ancestor_ids(request.location_id)
+                    if request.location_id is not None
+                    else set()
+                )
                 if not ancestor_ids:
                     return
                 query = query.where(
                     TutorProfile.locations.any(
-                        (Location.id.in_(ancestor_ids))
-                        & (Location.is_active.is_(True))
+                        (Location.id.in_(ancestor_ids)) & (Location.is_active.is_(True))
                     )
                 )
 
@@ -1039,7 +1085,10 @@ class TutoringRequestService:
             }
             location_matches = True
 
-            if requested_mode in {TutoringMode.IN_PERSON.value, TutoringMode.HYBRID.value}:
+            if requested_mode in {
+                TutoringMode.IN_PERSON.value,
+                TutoringMode.HYBRID.value,
+            }:
                 location_matches = bool(
                     tutor_location_ids.intersection(requested_ancestor_ids)
                 )
@@ -1061,7 +1110,10 @@ class TutoringRequestService:
 
             unmatched_criteria = []
 
-            if requested_mode in {TutoringMode.IN_PERSON.value, TutoringMode.HYBRID.value}:
+            if requested_mode in {
+                TutoringMode.IN_PERSON.value,
+                TutoringMode.HYBRID.value,
+            }:
                 if location_matches:
                     match_reasons.append(
                         "Serves the requested location or a broader area containing it."
@@ -1097,12 +1149,18 @@ class TutoringRequestService:
                 )
             )
 
-        response_rows = list((await self.db.scalars(
-            select(TutorRequestResponseModel).where(
-                TutorRequestResponseModel.tutoring_request_id == request.id
-            )
-        )).all())
-        response_by_tutor = {row.tutor_profile_id: row.decision.value for row in response_rows}
+        response_rows = list(
+            (
+                await self.db.scalars(
+                    select(TutorRequestResponseModel).where(
+                        TutorRequestResponseModel.tutoring_request_id == request.id
+                    )
+                )
+            ).all()
+        )
+        response_by_tutor = {
+            row.tutor_profile_id: row.decision.value for row in response_rows
+        }
         profile_ids_by_user = {tutor.user_id: tutor.id for tutor, _ in candidates}
         for item in matches:
             item.tutor_profile_id = profile_ids_by_user.get(item.tutor_user_id)

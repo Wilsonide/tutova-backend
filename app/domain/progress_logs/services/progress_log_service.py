@@ -21,6 +21,8 @@ from app.domain.tutoring_requests.models.tutoring_request import (
     TutoringRequestStatus,
 )
 from app.domain.tutors.models.tutor_profile import TutorProfile
+from app.domain.session_bookings.models.lesson_booking import LessonBooking, BookingStatus
+from app.domain.tutoring_requests.models.tutoring_request import TutoringMode
 
 
 class ProgressLogService:
@@ -103,6 +105,38 @@ class ProgressLogService:
                     else None
                 )
             )
+            from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement, MonthlyArrangementStatus
+            arrangement = await self.db.scalar(
+                select(MonthlyTutoringArrangement)
+                .where(
+                    MonthlyTutoringArrangement.tutoring_request_id == request.id,
+                    MonthlyTutoringArrangement.status == MonthlyArrangementStatus.ACTIVE,
+                )
+                .order_by(MonthlyTutoringArrangement.period_start.desc())
+            )
+            # Fallback to the latest non-cancelled period for historical rooms.
+            if arrangement is None:
+                arrangement = await self.db.scalar(
+                    select(MonthlyTutoringArrangement)
+                    .where(MonthlyTutoringArrangement.tutoring_request_id == request.id)
+                    .order_by(MonthlyTutoringArrangement.period_start.desc())
+                )
+            agreement_terms = {}
+            if arrangement:
+                from app.domain.agreements.models.tutoring_agreement import TutoringAgreement
+                agreement = await self.db.scalar(
+                    select(TutoringAgreement)
+                    .where(TutoringAgreement.tutoring_request_id == request.id)
+                    .order_by(TutoringAgreement.created_at.desc())
+                )
+                agreement_terms = (agreement.terms or {}) if agreement else {}
+            active_booking = None
+            if arrangement is not None:
+                active_booking = await self.db.scalar(
+                    select(LessonBooking)
+                    .where(LessonBooking.monthly_arrangement_id == arrangement.id)
+                    .order_by(LessonBooking.created_at.desc())
+                )
             rooms.append({
                 "id": request.id,
                 "status": request.status.value,
@@ -114,6 +148,12 @@ class ProgressLogService:
                 "learner_name": learner_name,
                 "subject_name": request.subject.name if request.subject else "Tutoring",
                 "tutoring_mode": request.tutoring_mode.value,
+                "contract_period_start": arrangement.period_start if arrangement else None,
+                "contract_period_end": arrangement.period_end if arrangement else None,
+                "lesson_days": agreement_terms.get("lesson_days", []),
+                "lesson_start_time": agreement_terms.get("lesson_start_time"),
+                "lesson_end_time": agreement_terms.get("lesson_end_time"),
+                "meeting_link": active_booking.meeting_link if active_booking else None,
             })
         return rooms
 
@@ -127,15 +167,51 @@ class ProgressLogService:
         if request.status != TutoringRequestStatus.ACCEPTED:
             raise HTTPException(409, "New progress updates are available while the tutoring request is active.")
         author_type = await self._participant_type(user, request)
+        if payload.meeting_link:
+            # Both authorised participants may replace the single active link.
+            if request.tutoring_mode == TutoringMode.IN_PERSON:
+                raise HTTPException(409, "Meeting links are not applicable to in-person-only tutoring.")
+            # A structured lesson-access update is allowed only for an online
+            # or hybrid tutoring relationship.
+            if request.tutoring_mode not in {TutoringMode.ONLINE, TutoringMode.HYBRID}:
+                raise HTTPException(409, "Meeting links are only available for online or hybrid tutoring.")
         is_concern = payload.entry_type == ProgressLogEntryType.CONCERN
 
+        from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement, MonthlyArrangementStatus
+        current_arrangement = await self.db.scalar(
+            select(MonthlyTutoringArrangement)
+            .where(
+                MonthlyTutoringArrangement.tutoring_request_id == request.id,
+                MonthlyTutoringArrangement.status == MonthlyArrangementStatus.ACTIVE,
+            )
+            .order_by(MonthlyTutoringArrangement.period_start.desc())
+        )
+        if payload.meeting_link:
+            if current_arrangement is None:
+                raise HTTPException(409, "There is no active paid monthly arrangement for this meeting-link update.")
+            active_booking = await self.db.scalar(
+                select(LessonBooking)
+                .where(LessonBooking.monthly_arrangement_id == current_arrangement.id)
+                .order_by(LessonBooking.created_at.desc())
+                .with_for_update()
+            )
+            if active_booking is None or active_booking.status not in {
+                BookingStatus.CONFIRMED,
+                BookingStatus.AWAITING_LEARNER_ACKNOWLEDGEMENT,
+            }:
+                raise HTTPException(409, "The online meeting link can only be updated for an active confirmed booking.")
+            # This is the one canonical active link. Each update is also retained
+            # in its progress-log entry as an auditable communication event.
+            active_booking.meeting_link = payload.meeting_link
         entry = ProgressLogEntry(
+            monthly_arrangement_id=current_arrangement.id if current_arrangement else None,
             tutoring_request_id=request.id,
             author_user_id=user.id,
             author_type=author_type,
             entry_type=payload.entry_type,
             log_date=datetime.now(timezone(timedelta(hours=1))).date(),
             message=payload.message.strip(),
+            meeting_link=payload.meeting_link,
             review_status=(
                 ProgressLogReviewStatus.FLAGGED if is_concern else ProgressLogReviewStatus.PENDING
             ),
@@ -157,8 +233,16 @@ class ProgressLogService:
                 await self.notifications.create(
                     user_id=recipient_id,
                     notification_type=NotificationType.PROGRESS_LOG_ENTRY,
-                    title="New tutoring progress update",
-                    message=f"{user.first_name} added an update to your Tutova learning log.",
+                    title=(
+                        "The active meeting link was updated"
+                        if payload.meeting_link
+                        else "New tutoring progress update"
+                    ),
+                    message=(
+                        f"{user.first_name} shared a new meeting link in your Tutova learning log. It replaces the previous active link."
+                        if payload.meeting_link
+                        else f"{user.first_name} added an update to your Tutova learning log."
+                    ),
                     data={"tutoring_request_id": str(request.id), "entry_id": str(entry.id)},
                 )
 

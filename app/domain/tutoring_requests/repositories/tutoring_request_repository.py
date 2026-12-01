@@ -1,6 +1,7 @@
 import uuid
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, cast, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -9,6 +10,7 @@ from app.domain.authentication.models.user import (
     UserRole,
     UserStatus,
 )
+from app.domain.subjects.models.subject import Subject
 from app.domain.tutoring_requests.models.tutor_request_response import (
     TutorRequestResponse,
     TutorResponseDecision,
@@ -18,7 +20,6 @@ from app.domain.tutoring_requests.models.tutoring_request import (
     TutoringRequestStatus,
 )
 from app.domain.tutors.models.tutor_profile import TutorProfile
-from app.domain.subjects.models.subject import Subject
 from app.domain.verification.models.tutor_verification import (
     TutorVerification,
     VerificationStatus,
@@ -147,12 +148,14 @@ class TutoringRequestRepository:
                 User.role == UserRole.TUTOR,
                 User.status == UserStatus.ACTIVE,
                 TutorVerification.status == VerificationStatus.APPROVED,
-                TutorProfile.subjects.any(
-                    Subject.id == subject_id
-                ),
-                TutorProfile.tutoring_modes.contains([tutoring_mode]),
+                TutorProfile.subjects.any(Subject.id == subject_id),
+                cast(
+                    TutorProfile.tutoring_modes,
+                    JSONB,
+                ).contains([tutoring_mode]),
             )
         )
+
         if selected_tutor_id is not None:
             stmt = stmt.where(TutorProfile.id == selected_tutor_id)
 

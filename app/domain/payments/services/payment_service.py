@@ -7,8 +7,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.domain.authentication.models.user import User
 from app.domain.agreements.models.tutoring_agreement import TutoringAgreement
+from app.domain.authentication.models.user import User
 from app.domain.payments.models.payment import Payment, PaymentStatus
 from app.domain.payments.paystack import PaystackError, PaystackProvider
 from app.domain.payments.schemas.payment import PaymentResponse
@@ -57,6 +57,7 @@ class PaymentService:
             raise HTTPException(
                 status_code=503, detail="Payment provider is not configured."
             )
+
         return PaystackProvider(
             settings.PAYSTACK_SECRET_KEY,
             base_url=settings.PAYSTACK_BASE_URL,
@@ -109,7 +110,11 @@ class PaymentService:
         payload: BookingCreate,
         idempotency_key: str,
     ) -> Payment:
-        """Collect payment against a proposed lesson before creating its booking."""
+        """Legacy payment-first endpoint is disabled for the mutual-agreement flow."""
+        raise HTTPException(
+            status_code=409,
+            detail="Submit a booking request first. Payment is available only after both parties accept the tutoring agreement.",
+        )
         if not idempotency_key or len(idempotency_key) > 120:
             raise HTTPException(
                 status_code=422, detail="A valid Idempotency-Key is required."
@@ -439,9 +444,23 @@ class PaymentService:
             raise HTTPException(
                 status_code=403, detail="Only the booking requester can pay."
             )
-        if booking.status != BookingStatus.CONFIRMED:
+        if booking.status not in {
+            BookingStatus.PENDING_CONFIRMATION,
+            BookingStatus.CONFIRMED,  # Legacy rows created by the previous flow.
+        }:
             raise HTTPException(
-                status_code=409, detail="Only confirmed bookings can be paid."
+                status_code=409,
+                detail="Payment is available only after the tutor and parent/learner agree on the schedule.",
+            )
+        agreement = await self.db.scalar(
+            select(TutoringAgreement)
+            .where(TutoringAgreement.booking_id == booking.id)
+            .with_for_update()
+        )
+        if agreement is None or agreement.status.value != "SIGNED":
+            raise HTTPException(
+                status_code=409,
+                detail="Payment is available only after both the tutor and parent/learner accept the tutoring schedule.",
             )
         arrangement = None
         if booking.monthly_arrangement_id is not None:
@@ -468,6 +487,24 @@ class PaymentService:
                 detail="This booking has no valid monthly contract price.",
             )
 
+        paid_query = select(Payment.id).where(Payment.status == PaymentStatus.PAID)
+        if arrangement is not None:
+            paid_query = paid_query.where(
+                Payment.monthly_arrangement_id == arrangement.id
+            )
+        else:
+            paid_query = paid_query.where(Payment.booking_id == booking.id)
+        already_paid = await self.db.scalar(paid_query)
+        if already_paid:
+            raise HTTPException(
+                status_code=409, detail="This booking has already been paid."
+            )
+        if booking.status == BookingStatus.CONFIRMED:
+            # Repair legacy unpaid rows so the status remains truthful.
+            booking.status = BookingStatus.PENDING_CONFIRMATION
+            booking.confirmed_at = None
+            await self.db.flush()
+
         pending_query = select(Payment).where(
             Payment.status == PaymentStatus.PENDING,
         )
@@ -481,23 +518,26 @@ class PaymentService:
             pending_query.order_by(Payment.created_at.desc())
         )
         if pending_payment is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"A payment is already awaiting completion. Retrieve payment {pending_payment.id} to reuse its checkout URL.",
-            )
-
-        paid_query = select(Payment.id).where(Payment.status == PaymentStatus.PAID)
-        if arrangement is not None:
-            paid_query = paid_query.where(
-                Payment.monthly_arrangement_id == arrangement.id
-            )
-        else:
-            paid_query = paid_query.where(Payment.booking_id == booking.id)
-        already_paid = await self.db.scalar(paid_query)
-        if already_paid:
-            raise HTTPException(
-                status_code=409, detail="This booking has already been paid."
-            )
+            # A learner may close/cancel the Paystack page and return later.
+            # Reuse the persisted attempt and its provider reference instead
+            # of blocking checkout or creating a duplicate payment record.
+            if pending_payment.checkout_url:
+                await self.db.commit()
+                await self.db.refresh(pending_payment)
+                return pending_payment
+            try:
+                pending_payment.checkout_url = await provider.initialize_payment(
+                    reference=pending_payment.provider_reference,
+                    amount_minor=pending_payment.amount_minor,
+                    currency=pending_payment.currency,
+                    email=user.email,
+                )
+                await self.db.commit()
+                await self.db.refresh(pending_payment)
+                return pending_payment
+            except Exception:
+                await self.db.rollback()
+                raise
 
         tutor = await self.db.get(TutorProfile, booking.tutor_profile_id)
         if tutor is None:
@@ -587,8 +627,13 @@ class PaymentService:
         if payment.status == PaymentStatus.PAID:
             # Idempotent recovery for payments committed before agreement
             # creation was wired into verification.
-            if payment.tutoring_request_id is not None and payment.booking_id is not None:
-                from app.domain.agreements.services.agreement_service import AgreementService
+            if (
+                payment.tutoring_request_id is not None
+                and payment.booking_id is not None
+            ):
+                from app.domain.agreements.services.agreement_service import (
+                    AgreementService,
+                )
 
                 existing_agreement_id = await self.db.scalar(
                     select(TutoringAgreement.id).where(
@@ -657,6 +702,9 @@ class PaymentService:
                         duration_minutes=payment.proposed_duration_minutes,
                         contract_months=payment.proposed_contract_months or 1,
                         monthly_arrangement_id=payment.monthly_arrangement_id,
+                        preferred_lesson_days=[
+                            payment.proposed_start_at.strftime("%a").upper()[:3]
+                        ],
                         lesson_notes=payment.proposed_lesson_notes,
                     ),
                     payment_verified=True,
@@ -668,7 +716,9 @@ class PaymentService:
             # Create the agreement in the same transaction as the verified
             # payment and booking. This also repairs a pre-existing booking
             # if a prior verification attempt committed without its agreement.
-            from app.domain.agreements.services.agreement_service import AgreementService
+            from app.domain.agreements.services.agreement_service import (
+                AgreementService,
+            )
 
             await AgreementService(self.db).create_for_booking(
                 await self.db.get(LessonBooking, payment.booking_id)
@@ -677,6 +727,15 @@ class PaymentService:
         payment.status = PaymentStatus.PAID
         payment.paid_at = datetime.now(timezone.utc)
         payment.failure_reason = None
+        if payment.booking_id is not None:
+            paid_booking = await self.db.scalar(
+                select(LessonBooking)
+                .where(LessonBooking.id == payment.booking_id)
+                .with_for_update()
+            )
+            if paid_booking is not None:
+                paid_booking.status = BookingStatus.CONFIRMED
+                paid_booking.confirmed_at = payment.paid_at
         if payment.monthly_arrangement_id is not None:
             arrangement = await self.db.get(
                 MonthlyTutoringArrangement, payment.monthly_arrangement_id

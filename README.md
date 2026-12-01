@@ -221,3 +221,16 @@ alembic upgrade head
 The email confirmation link expires after 24 hours and is single-use. Signed-in
 users who have not confirmed their email see a prompt in the application to
 request another confirmation email.
+
+## Tutor onboarding reminder emails
+
+Tutor accounts receive an initial onboarding-completion email after registration.
+The Vercel cron configured in `vercel.json` checks daily and sends another reminder
+only when at least 48 hours have elapsed since the previous reminder. Reminders stop
+once the tutor submits verification.
+
+Set `CRON_SECRET` in the backend deployment environment to a long, random secret.
+Vercel sends it as a bearer token to the protected
+`/api/v1/internal/tasks/tutor-onboarding-reminders` endpoint. The cron runs at
+09:00 UTC (10:00 WAT). Apply the latest Alembic migration before deploying the
+updated application.

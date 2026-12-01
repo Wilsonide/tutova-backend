@@ -22,7 +22,7 @@ class ProgressLogRepository:
     async def get_by_id_with_author(self, entry_id: uuid.UUID) -> ProgressLogEntry:
         result = await self.db.execute(
             select(ProgressLogEntry)
-            .options(selectinload(ProgressLogEntry.author))
+            .options(selectinload(ProgressLogEntry.author), selectinload(ProgressLogEntry.monthly_arrangement))
             .where(ProgressLogEntry.id == entry_id)
         )
         return result.scalar_one()
@@ -30,7 +30,7 @@ class ProgressLogRepository:
     async def list_for_request(self, request_id: uuid.UUID) -> list[ProgressLogEntry]:
         result = await self.db.scalars(
             select(ProgressLogEntry)
-            .options(selectinload(ProgressLogEntry.author))
+            .options(selectinload(ProgressLogEntry.author), selectinload(ProgressLogEntry.monthly_arrangement))
             .where(ProgressLogEntry.tutoring_request_id == request_id)
             .order_by(ProgressLogEntry.created_at.asc())
         )
@@ -46,6 +46,7 @@ class ProgressLogRepository:
             .options(
                 selectinload(ProgressLogEntry.author),
                 selectinload(ProgressLogEntry.tutoring_request),
+                selectinload(ProgressLogEntry.monthly_arrangement),
             )
             .order_by(ProgressLogEntry.created_at.desc())
             .limit(limit)

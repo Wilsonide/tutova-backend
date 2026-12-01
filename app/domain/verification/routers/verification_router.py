@@ -212,6 +212,19 @@ async def review_verification(
         data,
     )
     await db.commit()
+    if result.status.value in {"APPROVED", "REJECTED"}:
+        from app.domain.authentication.models.user import User
+        from app.core.email_service import send_tutor_verification_result
+        import asyncio
+        tutor = await db.get(User, result.tutor_user_id)
+        if tutor and tutor.email:
+            await asyncio.to_thread(
+                send_tutor_verification_result,
+                tutor.email,
+                f"{tutor.first_name} {tutor.last_name}".strip(),
+                result.status.value,
+                result.review_notes,
+            )
     return result
 
 

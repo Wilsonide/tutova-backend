@@ -1,4 +1,5 @@
-"""Paystack collection and transfer adapter.
+"""
+Paystack collection and transfer adapter.
 
 All amounts passed to Paystack are integer minor units (kobo for NGN).
 The adapter deliberately verifies every collection server-to-server; webhooks
@@ -188,15 +189,25 @@ class PaystackProvider:
                 )
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise PaystackError("Unable to retrieve the bank directory from Paystack.") from exc
-        if response.is_error or not isinstance(payload, dict) or payload.get("status") is not True:
+            raise PaystackError(
+                "Unable to retrieve the bank directory from Paystack."
+            ) from exc
+        if (
+            response.is_error
+            or not isinstance(payload, dict)
+            or payload.get("status") is not True
+        ):
             raise PaystackError("Paystack could not provide the bank directory.")
         data = payload.get("data")
         if not isinstance(data, list):
             raise PaystackError("Paystack returned an invalid bank directory.")
         banks = []
         for item in data:
-            if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("code"), str):
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("code"), str)
+            ):
                 banks.append({"name": item["name"], "code": item["code"]})
         return banks
 
@@ -209,7 +220,11 @@ class PaystackProvider:
             raise ValueError("Account name and bank name are required")
         banks = await self.list_banks()
         selected_bank = next(
-            (bank for bank in banks if bank["name"].casefold() == bank_name.strip().casefold()),
+            (
+                bank
+                for bank in banks
+                if bank["name"].casefold() == bank_name.strip().casefold()
+            ),
             None,
         )
         if selected_bank is None:

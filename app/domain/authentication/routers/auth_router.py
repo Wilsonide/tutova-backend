@@ -1,4 +1,5 @@
 from typing import Annotated
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +8,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.domain.authentication.models import User
+from app.domain.authentication.models.user import UserRole
 from app.domain.authentication.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
@@ -79,6 +81,26 @@ async def register(
     set_refresh_cookie(response, refresh_token)
     # Account creation is committed before the confirmation email is sent.
     await service.send_email_confirmation(user)
+    if user.role == UserRole.TUTOR:
+        # Send the first onboarding nudge immediately; the two-day cron picks
+        # up the next reminder only if the tutor has not submitted verification.
+        import asyncio
+        from app.core.email_service import send_tutor_onboarding_reminder
+        from app.domain.verification.models.tutor_onboarding_reminder import TutorOnboardingReminder
+        reminder = TutorOnboardingReminder(
+            tutor_user_id=user.id,
+            reminder_count=1,
+            last_sent_at=datetime.now(timezone.utc),
+        )
+        db.add(reminder)
+        await db.commit()
+        await asyncio.to_thread(
+            send_tutor_onboarding_reminder,
+            user.email,
+            f"{user.first_name} {user.last_name}".strip(),
+            f"{settings.FRONTEND_BASE_URL.rstrip('/')}/tutor/onboarding",
+            1,
+        )
     return TokenResponse(access_token=access_token)
 
 

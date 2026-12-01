@@ -123,6 +123,10 @@ class MonthlyTutoringArrangement(
     commission_schedule: Mapped[list[dict]] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]"
     )
+    # Parent/learner's preferred recurring lesson days, agreed during booking review.
+    preferred_lesson_days: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )
     completed_months_at_creation: Mapped[Decimal] = mapped_column(
         Numeric(8, 2), nullable=False
     )
@@ -154,6 +158,10 @@ class MonthlyTutoringArrangement(
         default=MonthlyArrangementStatus.PENDING_PAYMENT,
         nullable=False,
         index=True,
+    )
+
+    meet_greet_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
     paid_at: Mapped[datetime | None] = mapped_column(

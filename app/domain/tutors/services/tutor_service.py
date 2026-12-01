@@ -88,6 +88,15 @@ class TutorService:
                     detail=f"{field} cannot be null.",
                 )
 
+        effective_modes = update_data.get("tutoring_modes", profile.tutoring_modes) or []
+        effective_pc = update_data.get("has_pc_for_online_teaching", profile.has_pc_for_online_teaching)
+        effective_resources = update_data.get("provides_online_teaching_resources", profile.provides_online_teaching_resources)
+        if any(mode in {"ONLINE", "HYBRID"} for mode in effective_modes):
+            if not effective_pc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Confirm that you possess a PC for online or hybrid teaching.")
+            if not effective_resources:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Confirm that you will provide and manage online teaching resources.")
+
         return await self.tutors.update(profile, update_data)
 
     async def update_catalog_selection(self, user: User, data):

@@ -12,6 +12,7 @@ from app.core.dependencies import (
 )
 from app.domain.session_bookings.schemas.booking import (
     BookingAccept,
+    BookingMeetingLinkUpdate,
     BookingCancel,
     BookingCreate,
     BookingDecline,
@@ -141,6 +142,18 @@ async def accept_booking(
         background_tasks,
     )
 
+
+
+@router.patch("/{booking_id}/meeting-link", response_model=BookingResponse)
+async def update_meeting_link(
+    booking_id: uuid.UUID,
+    payload: BookingMeetingLinkUpdate,
+    current_user: RequireTutor,
+    db: DBSession,
+):
+    return await BookingService(db).update_meeting_link(
+        current_user, booking_id, payload.meeting_link
+    )
 
 # =====================================================
 # DECLINE BOOKING - TUTOR ONLY

@@ -62,6 +62,10 @@ class TutorProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
     )
 
+    # Online-teaching readiness declarations. Required whenever ONLINE or HYBRID is selected.
+    has_pc_for_online_teaching: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
+    provides_online_teaching_resources: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
+
     service_area: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,

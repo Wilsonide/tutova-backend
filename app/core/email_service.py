@@ -277,3 +277,62 @@ def send_tutor_booking_response_to_learner(
             "The Tutova Team"
         ),
     )
+
+
+def send_tutor_verification_result(
+    recipient: str,
+    tutor_name: str,
+    decision: str,
+    review_notes: str | None = None,
+) -> None:
+    """Notify a tutor when an administrator approves or rejects verification."""
+    approved = decision.upper() == "APPROVED"
+    subject = (
+        "Your Tutova tutor application has been approved"
+        if approved else "An update on your Tutova tutor application"
+    )
+    if approved:
+        message = (
+            f"Hello {tutor_name},\\n\\n"
+            "Good news — your tutor verification has been approved. "
+            "Your profile is now eligible to appear to learners, subject to the "
+            "usual account and safeguarding requirements.\\n\\n"
+            f"Visit your tutor dashboard: {_frontend_url('/dashboard')}\\n\\n"
+            "Thank you for choosing to teach with Tutova."
+        )
+    else:
+        message = (
+            f"Hello {tutor_name},\\n\\n"
+            "We have reviewed your tutor application and unfortunately it was not approved.\\n\\n"
+            f"Review feedback: {review_notes or 'Please contact Tutova support for further information.'}\\n\\n"
+            f"Sign in to review your application: {_frontend_url('/tutor/onboarding')}\\n\\n"
+            "If you need clarification or assistance, contact hello@tutova.ng."
+        )
+    _send_email(recipient, subject, message)
+
+
+def send_tutor_onboarding_reminder(
+    recipient: str,
+    tutor_name: str,
+    onboarding_url: str,
+    reminder_number: int,
+) -> None:
+    subject = (
+        "Complete your Tutova tutor onboarding"
+        if reminder_number <= 1
+        else "Reminder: your Tutova tutor onboarding is still incomplete"
+    )
+    _send_email(
+        recipient,
+        subject,
+        (
+            f"Hello {tutor_name},\\n\\n"
+            "You have created a tutor account on Tutova. Please complete the "
+            "onboarding and verification steps so your profile can be reviewed and "
+            "made available to learners. The required profile information and documents "
+            "must be submitted before verification can begin.\\n\\n"
+            f"Continue your onboarding here: {onboarding_url}\\n\\n"
+            "If you have already completed the process, you can ignore this message. "
+            "For assistance, contact hello@tutova.ng."
+        ),
+    )

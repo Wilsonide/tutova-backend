@@ -33,6 +33,8 @@ class AdminTutorService:
                 "teaching_languages",
                 "learner_age_groups",
                 "tutoring_modes",
+                "has_pc_for_online_teaching",
+                "provides_online_teaching_resources",
                 "subjects",
                 "locations",
             ]
@@ -53,6 +55,12 @@ class AdminTutorService:
 
         if not profile.tutoring_modes:
             missing.append("tutoring_modes")
+
+        if any(mode in {"ONLINE", "HYBRID"} for mode in (profile.tutoring_modes or [])):
+            if not profile.has_pc_for_online_teaching:
+                missing.append("has_pc_for_online_teaching")
+            if not profile.provides_online_teaching_resources:
+                missing.append("provides_online_teaching_resources")
 
         if not profile.subjects:
             missing.append("subjects")

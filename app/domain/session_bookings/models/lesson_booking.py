@@ -24,7 +24,8 @@ class BookingStatus(str, enum.Enum):
     # New learner-initiated booking workflow.
     PENDING_TUTOR_CONFIRMATION = "PENDING_TUTOR_CONFIRMATION"
 
-    # Legacy status retained for existing bookings during migration.
+    # Used while the tutor and learner review the monthly agreement; also
+    # retained for legacy bookings that do not yet have an agreement record.
     PENDING_CONFIRMATION = "PENDING_CONFIRMATION"
 
     CONFIRMED = "CONFIRMED"

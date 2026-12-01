@@ -30,6 +30,12 @@ class ProgressLogEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_progress_log_author_created", "author_user_id", "created_at"),
     )
 
+    monthly_arrangement_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("monthly_tutoring_arrangements.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     tutoring_request_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("tutoring_requests.id", ondelete="CASCADE"),
@@ -56,6 +62,7 @@ class ProgressLogEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     log_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     message: Mapped[str] = mapped_column(Text, nullable=False)
+    meeting_link: Mapped[str | None] = mapped_column(Text, nullable=True)
     review_status: Mapped[ProgressLogReviewStatus] = mapped_column(
         Enum(
             ProgressLogReviewStatus,
@@ -76,6 +83,15 @@ class ProgressLogEntry(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     admin_review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     tutoring_request = relationship("TutoringRequest")
+    monthly_arrangement = relationship("MonthlyTutoringArrangement")
+
+    @property
+    def contract_period_start(self):
+        return self.monthly_arrangement.period_start if self.monthly_arrangement else None
+
+    @property
+    def contract_period_end(self):
+        return self.monthly_arrangement.period_end if self.monthly_arrangement else None
     author = relationship("User", foreign_keys=[author_user_id])
     admin_reviewer = relationship("User", foreign_keys=[admin_reviewed_by_user_id])
 

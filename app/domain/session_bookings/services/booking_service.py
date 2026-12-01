@@ -1,6 +1,7 @@
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from urllib.parse import urlsplit
 
 from fastapi import BackgroundTasks, HTTPException, status
 from sqlalchemy import select
@@ -181,28 +182,13 @@ class BookingService:
                 detail="This tutoring request has no assigned tutor.",
             )
 
-        if payload.monthly_arrangement_id is None:
+        # Booking requests are created before payment. Checkout is enabled only
+        # after the tutor and requester have both accepted the agreement.
+        if payload.monthly_arrangement_id is not None and not payment_verified:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "Payment must be initialized and verified before a lesson booking can be created. "
-                    "Use the payment-first checkout flow."
-                ),
+                detail="Do not attach an existing paid arrangement to a new booking request.",
             )
-
-        if not payment_verified:
-            paid_payment_id = await self.db.scalar(
-                select(Payment.id).where(
-                    Payment.monthly_arrangement_id == payload.monthly_arrangement_id,
-                    Payment.requester_user_id == user.id,
-                    Payment.status == PaymentStatus.PAID,
-                ).limit(1)
-            )
-            if paid_payment_id is None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="A verified payment is required before creating this lesson booking.",
-                )
 
         start_at = payload.start_at.astimezone(timezone.utc)
 
@@ -213,6 +199,9 @@ class BookingService:
             )
 
         end_at = start_at + timedelta(minutes=payload.duration_minutes)
+        # The contract start date is independent of the recurring lesson days.
+        # The first lesson is selected by the tutor when the recurring time is agreed.
+        local_start = start_at.astimezone(timezone(timedelta(hours=1)))
 
         # Lock order: tutoring request -> requester -> tutor.
         # This serializes overlapping booking creation for the learner
@@ -270,21 +259,26 @@ class BookingService:
                     status_code=status.HTTP_409_CONFLICT,
                     detail="The selected tutoring arrangement is not available for this booking.",
                 )
-            if not (arrangement.period_start <= payload.start_at.date() <= arrangement.period_end):
+            if not (arrangement.period_start <= local_start.date() <= arrangement.period_end):
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="The lesson date must fall within the tutoring arrangement.",
                 )
+            if arrangement.preferred_lesson_days and arrangement.preferred_lesson_days != payload.preferred_lesson_days:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="The existing arrangement has different preferred lesson days.",
+                )
+            arrangement.preferred_lesson_days = payload.preferred_lesson_days
             monthly_fee_minor = arrangement.monthly_fee_minor
             monthly_fee = Decimal(monthly_fee_minor) / Decimal(100)
         else:
-            period_start = payload.start_at.date()
+            period_start = local_start.date()
             month_index = period_start.month - 1 + payload.contract_months
             year = period_start.year + month_index // 12
             month = month_index % 12 + 1
-            # Last day of the month immediately before the calculated anniversary.
-            next_month = date(year, month, 1)
-            period_end = next_month - timedelta(days=1)
+            # Tutova contract periods are fixed-length: 30 or 60 calendar days.
+            period_end = period_start + timedelta(days=30 * payload.contract_months)
             duration_months = payload.contract_months
             gross_amount_minor = monthly_fee_minor * duration_months
 
@@ -337,6 +331,7 @@ class BookingService:
                 learner_fee_minor=learner_fee_minor,
                 tutor_earning_minor=tutor_earning_minor,
                 commission_schedule=commission_schedule,
+                preferred_lesson_days=payload.preferred_lesson_days,
                 completed_months_at_creation=Decimal(completed_months_at_creation),
                 currency="NGN",
                 period_start=period_start,
@@ -348,25 +343,8 @@ class BookingService:
 
         gross_amount_minor = monthly_fee_minor * arrangement.duration_months
 
-        if await self.bookings.has_tutor_conflict(
-            tutor_profile_id=locked_tutor.id,
-            start_at=start_at,
-            end_at=end_at,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=("The tutor already has another booking during this time."),
-            )
-
-        if await self.bookings.has_requester_conflict(
-            requester_user_id=user.id,
-            start_at=start_at,
-            end_at=end_at,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=("You already have another booking during this time."),
-            )
+        # No time slot is reserved at request creation. The tutor's proposed
+        # recurring time is checked for conflicts during agreement negotiation.
 
         # The learner does not supply a meeting link.
         # The tutor may supply one when accepting the booking.
@@ -400,11 +378,15 @@ class BookingService:
 
         try:
             await self.bookings.create(booking)
+            from app.domain.agreements.services.agreement_service import AgreementService
+            await AgreementService(self.db).create_for_booking(
+                booking, preferred_lesson_days=payload.preferred_lesson_days
+            )
             await NotificationService(self.db).create(
                 user_id=locked_tutor.user_id,
                 notification_type=NotificationType.BOOKING_REQUEST_RECEIVED,
-                title="New paid lesson booking request",
-                message="A learner has completed payment and submitted a lesson booking for your review.",
+                title="New lesson booking request",
+                message="A parent or learner has submitted preferred lesson days and a contract period for your review.",
                 data={
                     "booking_id": str(booking.id),
                     "tutoring_request_id": str(request.id),
@@ -412,11 +394,11 @@ class BookingService:
             )
             await NotificationService(self.db).create(
                 user_id=user.id,
-                notification_type=NotificationType.BOOKING_PAYMENT_CONFIRMED,
-                title="Your payment is confirmed",
+                notification_type=NotificationType.BOOKING_REQUEST_RECEIVED,
+                title="Your booking request was submitted",
                 message=(
-                    "Your payment was verified and your lesson booking request "
-                    "has been sent to the tutor for review."
+                    "Your preferred lesson days and contract period have been sent to the tutor. "
+                    "Payment will become available after both parties accept the schedule."
                 ),
                 data={
                     "booking_id": str(booking.id),
@@ -512,6 +494,7 @@ class BookingService:
                         else None
                     ),
                     "subject_name": subject.name if subject is not None else None,
+                    "tutoring_mode": (booking.tutoring_request.tutoring_mode.value if booking.tutoring_request and hasattr(booking.tutoring_request.tutoring_mode, "value") else (str(booking.tutoring_request.tutoring_mode) if booking.tutoring_request else None)),
                 }
             )
             responses.append(response)
@@ -556,8 +539,8 @@ class BookingService:
         payload: BookingAccept,
         background_tasks: BackgroundTasks | None = None,
     ) -> BookingResponse:
+        """Route tutors to agreement review; payment is deferred until mutual acceptance."""
         tutor = await self._get_verified_tutor(user)
-
         booking = await self.bookings.get_by_id_for_update(booking_id)
 
         if booking is None:
@@ -565,145 +548,74 @@ class BookingService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Booking not found.",
             )
-
         if booking.tutor_profile_id != tutor.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You are not assigned to this booking.",
             )
-
         if booking.status != BookingStatus.PENDING_TUTOR_CONFIRMATION:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This booking is not awaiting your acceptance.",
+                detail="This booking is not awaiting tutor review.",
             )
 
-        agreement_exists = await self.db.scalar(
-            select(TutoringAgreement.id).where(
+        request = await self._get_request_for_update(booking.tutoring_request_id)
+        if (
+            request.status != TutoringRequestStatus.ACCEPTED
+            or request.assigned_tutor_id != tutor.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The tutoring request is no longer assigned to you and cannot be accepted.",
+            )
+
+        agreement = await self.db.scalar(
+            select(TutoringAgreement).where(
                 TutoringAgreement.booking_id == booking.id
             )
         )
-        if agreement_exists is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "This booking requires agreement review. Open the Tutoring "
-                    "Agreements page to accept the terms or request changes."
-                ),
-            )
+        if agreement is None:
+            # Create the agreement after the tutor accepts the unpaid booking
+            # request. Payment is deferred until both parties accept the
+            # recurring schedule in the agreement.
+            from app.domain.agreements.services.agreement_service import AgreementService
 
-        if booking.start_at <= datetime.now(timezone.utc):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=("This requested lesson time has already passed."),
-            )
+            await AgreementService(self.db).create_for_booking(booking)
 
-        # Follow the same lock order used when creating bookings:
-        # tutoring request -> requester -> tutor.
-        request = await self._get_request_for_update(booking.tutoring_request_id)
+        # Mark the booking as being in agreement review so it no longer shows
+        # an actionable "Accept lesson" button while the learner reviews terms.
+        booking.status = BookingStatus.PENDING_CONFIRMATION
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return BookingResponse.model_validate(booking)
 
-        if request.status != TutoringRequestStatus.ACCEPTED:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "The tutoring request is no longer accepted. "
-                    "This booking cannot be confirmed."
-                ),
-            )
-
-        if request.assigned_tutor_id != tutor.id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "You are no longer the tutor assigned to this tutoring request."
-                ),
-            )
-
-        locked_requester = await self.bookings.lock_requester(booking.requester_user_id)
-
-        if locked_requester is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Learner account not found.",
-            )
-
-        locked_tutor = await self.bookings.lock_tutor(tutor.id)
-
-        if locked_tutor is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Tutor profile not found.",
-            )
-
-        if await self.bookings.has_tutor_conflict(
-            tutor_profile_id=tutor.id,
-            start_at=booking.start_at,
-            end_at=booking.end_at,
-            exclude_booking_id=booking.id,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=("You are no longer available at the requested lesson time."),
-            )
-
-        if await self.bookings.has_requester_conflict(
-            requester_user_id=booking.requester_user_id,
-            start_at=booking.start_at,
-            end_at=booking.end_at,
-            exclude_booking_id=booking.id,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=("The learner already has another booking during this time."),
-            )
-
-        if request.tutoring_mode == TutoringMode.IN_PERSON:
-            if payload.meeting_link:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        "A meeting link cannot be supplied for an in-person lesson."
-                    ),
-                )
-
-            booking.meeting_link = None
-
-        else:
-            booking.meeting_link = payload.meeting_link
-
-        try:
-            booking.status = BookingStatus.CONFIRMED
-            booking.confirmed_at = datetime.now(timezone.utc)
-            requester = await self.db.get(User, booking.requester_user_id)
-            await NotificationService(self.db).create(
-                user_id=booking.requester_user_id,
-                notification_type=NotificationType.BOOKING_ACCEPTED,
-                title="Your tutor accepted the booking",
-                message="Your tutor accepted the lesson booking. Review the confirmed session details.",
-                data={
-                    "booking_id": str(booking.id),
-                    "tutoring_request_id": str(booking.tutoring_request_id),
-                },
-            )
-
-            await self.bookings.commit()
-            await self.db.refresh(booking)
-
-            if background_tasks is not None and requester is not None:
-                background_tasks.add_task(
-                    send_tutor_booking_response_to_learner,
-                    requester.email,
-                    f"{user.first_name} {user.last_name}".strip() or "Your tutor",
-                    "ACCEPT",
-                    str(booking.id),
-                    booking.start_at,
-                )
-
-            return BookingResponse.model_validate(booking)
-
-        except Exception:
-            await self.bookings.rollback()
-            raise
+    async def update_meeting_link(self, user: User, booking_id: uuid.UUID, meeting_link: str) -> BookingResponse:
+        tutor = await self._get_verified_tutor(user)
+        booking = await self.bookings.get_by_id_for_update(booking_id)
+        if booking is None:
+            raise HTTPException(status_code=404, detail="Booking not found.")
+        if booking.tutor_profile_id != tutor.id:
+            raise HTTPException(status_code=403, detail="You are not assigned to this booking.")
+        if booking.status not in {BookingStatus.CONFIRMED, BookingStatus.AWAITING_LEARNER_ACKNOWLEDGEMENT}:
+            raise HTTPException(status_code=409, detail="Meeting details can only be updated for an active booking.")
+        request = await self.db.get(TutoringRequest, booking.tutoring_request_id)
+        if request is None or request.tutoring_mode == TutoringMode.IN_PERSON:
+            raise HTTPException(status_code=409, detail="Meeting links are only available for online or hybrid lessons.")
+        link = meeting_link.strip()
+        parsed_link = urlsplit(link)
+        if parsed_link.scheme not in {"https", "http"} or not parsed_link.netloc:
+            raise HTTPException(status_code=422, detail="Enter a valid meeting URL beginning with https:// or http://.")
+        booking.meeting_link = link
+        await NotificationService(self.db).create(
+            user_id=booking.requester_user_id,
+            notification_type=NotificationType.BOOKING_ACCEPTED,
+            title="Your tutor updated the lesson meeting link",
+            message="Open your booking to view the latest online lesson link.",
+            data={"booking_id": str(booking.id), "meeting_link": link},
+        )
+        await self.db.commit()
+        await self.db.refresh(booking)
+        return BookingResponse.model_validate(booking)
 
     # ---------------------------------------------------------
     # Legacy confirmation - Existing bookings only
@@ -739,10 +651,34 @@ class BookingService:
                 detail=("This booking is not awaiting legacy confirmation."),
             )
 
+        agreement = await self.db.scalar(
+            select(TutoringAgreement).where(TutoringAgreement.booking_id == booking.id)
+        )
+        if agreement is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This booking uses the monthly agreement workflow. Review and "
+                    "approve the tutoring agreement instead of using legacy booking confirmation."
+                ),
+            )
+
         if booking.start_at <= datetime.now(timezone.utc):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This proposed lesson time has already passed.",
+            )
+
+        paid_payment = await self.db.scalar(
+            select(Payment.id).where(
+                Payment.booking_id == booking.id,
+                Payment.status == PaymentStatus.PAID,
+            )
+        )
+        if paid_payment is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A booking cannot be confirmed until payment has been successfully verified.",
             )
 
         try:

@@ -135,6 +135,7 @@ class RefereeService:
 
             details_unchanged = (
                 referee is not None
+                and referee.title == item.title.strip()
                 and referee.full_name == item.full_name.strip()
                 and referee.job_title == item.job_title.strip()
                 and referee.relationship_to_tutor == item.relationship_to_tutor.strip()
@@ -152,6 +153,7 @@ class RefereeService:
             if referee is None:
                 referee = TutorReferee(
                     tutor_user_id=tutor.id,
+                    title=item.title.strip(),
                     full_name=item.full_name.strip(),
                     email=email,
                     job_title=item.job_title.strip(),
@@ -162,6 +164,7 @@ class RefereeService:
                 )
                 self.db.add(referee)
             else:
+                referee.title = item.title.strip()
                 referee.full_name = item.full_name.strip()
                 referee.job_title = item.job_title.strip()
                 referee.relationship_to_tutor = item.relationship_to_tutor.strip()
@@ -280,6 +283,7 @@ class RefereeService:
             # Create a new row so the replacement referee must respond afresh.
             invitation = TutorReferee(
                 tutor_user_id=tutor.id,
+                title=referee.title,
                 full_name=referee.full_name,
                 email=new_email,
                 job_title=referee.job_title,

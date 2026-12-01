@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 AgeGroup = Literal["PRIMARY", "SECONDARY", "ADULT"]
 TutoringMode = Literal["ONLINE", "IN_PERSON", "HYBRID"]
@@ -32,6 +32,17 @@ class TutorProfileCreate(BaseModel):
     )
 
     service_area: str | None = Field(default=None, max_length=255)
+    has_pc_for_online_teaching: bool = False
+    provides_online_teaching_resources: bool = False
+
+    @model_validator(mode="after")
+    def validate_online_readiness(self):
+        if any(mode in {"ONLINE", "HYBRID"} for mode in self.tutoring_modes):
+            if not self.has_pc_for_online_teaching:
+                raise ValueError("Tutors offering online or hybrid lessons must confirm they possess a PC.")
+            if not self.provides_online_teaching_resources:
+                raise ValueError("Tutors offering online or hybrid lessons must confirm they provide and manage online teaching resources.")
+        return self
 
     @field_validator("teaching_languages")
     @classmethod
@@ -90,6 +101,8 @@ class TutorProfileUpdate(BaseModel):
     )
 
     service_area: str | None = Field(default=None, max_length=255)
+    has_pc_for_online_teaching: bool | None = None
+    provides_online_teaching_resources: bool | None = None
 
     @field_validator("teaching_languages")
     @classmethod
@@ -148,6 +161,8 @@ class TutorProfileResponse(BaseModel):
     location_ids: list[uuid.UUID] = Field(default_factory=list)
     profile_picture_url: str | None = None
     service_area: str | None
+    has_pc_for_online_teaching: bool = False
+    provides_online_teaching_resources: bool = False
     created_at: datetime
     updated_at: datetime
 

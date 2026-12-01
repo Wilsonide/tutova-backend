@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     CLOUDINARY_IDENTITY_DOCUMENT_MAX_SIZE: int = 10 * 1024 * 1024
     CLOUDINARY_IDENTITY_DOCUMENT_URL_TTL_SECONDS: int = 300
     FRONTEND_BASE_URL: str = "http://localhost:3000"
+    CRON_SECRET: str = ""
     RESEND_API_KEY: str = ""
     RESEND_FROM_EMAIL: str = "Tutova No Reply <no-reply@contact.tutova.ng>"
     EMAIL_PROVIDER: str = "RESEND"

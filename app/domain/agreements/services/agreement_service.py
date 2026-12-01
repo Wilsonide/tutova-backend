@@ -1,4 +1,5 @@
 import uuid
+from urllib.parse import urlsplit
 from datetime import datetime, timezone, timedelta
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -6,7 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.domain.authentication.models.user import User, UserRole
 from app.domain.agreements.models.tutoring_agreement import TutoringAgreement, AgreementStatus
-from app.domain.agreements.schemas.agreement import AgreementChangeRequest, AgreementLearnerDecision
+from app.domain.agreements.schemas.agreement import AgreementChangeRequest, AgreementLearnerDecision, MeetAndGreetUpdate
+from app.domain.session_bookings.schemas.booking import TutorScheduleAccept
 from app.domain.notifications.models.notification import NotificationType
 from app.domain.notifications.services.notification_service import NotificationService
 from app.domain.payments.models.payment import Payment, PaymentStatus
@@ -24,18 +26,29 @@ class AgreementService:
         return {
             "start_at": booking.start_at.isoformat(), "end_at": booking.end_at.isoformat(),
             "duration_minutes": booking.duration_minutes, "location_id": str(booking.location_id) if booking.location_id else None,
-            "meeting_link": booking.meeting_link, "lesson_notes": booking.lesson_notes,
+            "lesson_notes": booking.lesson_notes,
+            "lesson_days": [], "lesson_start_time": None, "lesson_end_time": None,
             "monthly_fee": str(booking.monthly_fee) if booking.monthly_fee is not None else None,
             "gross_amount_minor": booking.gross_amount_minor, "currency": booking.currency,
         }
 
-    async def create_for_booking(self, booking: LessonBooking) -> TutoringAgreement:
+    async def create_for_booking(
+        self, booking: LessonBooking, preferred_lesson_days: list[str] | None = None
+    ) -> TutoringAgreement:
         existing = await self.db.scalar(
             select(TutoringAgreement).where(TutoringAgreement.booking_id == booking.id)
         )
         if existing:
             return existing
         terms = self._snapshot(booking)
+        if preferred_lesson_days is None and booking.monthly_arrangement_id:
+            from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
+            arrangement_for_days = await self.db.get(MonthlyTutoringArrangement, booking.monthly_arrangement_id)
+            preferred_lesson_days = arrangement_for_days.preferred_lesson_days if arrangement_for_days else []
+        terms["lesson_days"] = preferred_lesson_days or []
+        terms["lesson_start_time"] = None
+        terms["lesson_end_time"] = None
+        terms["schedule_timezone"] = "Africa/Lagos"
         from app.domain.locations.models.location import Location
         from app.domain.subjects.models.subject import Subject
         from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
@@ -143,6 +156,19 @@ class AgreementService:
             else:
                 venue = (agreement.terms or {}).get("venue") or "To be confirmed"
 
+            # The booking is considered paid only when a successful payment
+            # record exists. Agreement acceptance/booking confirmation alone
+            # must never be presented as proof of payment.
+            paid_payment_id = (
+                await self.db.scalar(
+                    select(Payment.id).where(
+                        Payment.booking_id == agreement.booking_id,
+                        Payment.status == PaymentStatus.PAID,
+                    ).limit(1)
+                )
+                if agreement.booking_id else None
+            )
+
             item = {
                 "id": agreement.id,
                 "booking_id": agreement.booking_id,
@@ -165,19 +191,123 @@ class AgreementService:
                 "contract_start_date": contract_start,
                 "contract_end_date": contract_end,
                 "venue": venue,
+                "meeting_link": booking.meeting_link if booking else None,
+                "payment_completed": paid_payment_id is not None,
             }
             response.append(item)
         return response
 
-    async def tutor_accept(self, user: User, agreement_id: uuid.UUID):
-        tutor_id=await self.db.scalar(select(TutorProfile.id).where(TutorProfile.user_id==user.id))
-        agreement=await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id==agreement_id).with_for_update())
-        if agreement is None: raise HTTPException(404,"Agreement not found.")
-        if tutor_id is None or agreement.tutor_profile_id!=tutor_id: raise HTTPException(403,"You are not the tutor for this agreement.")
-        if agreement.status not in {AgreementStatus.PENDING_TUTOR_REVIEW, AgreementStatus.CHANGES_REQUESTED}: raise HTTPException(409,"This agreement is not awaiting tutor review.")
-        agreement.status=AgreementStatus.PENDING_LEARNER_APPROVAL; agreement.tutor_reviewed_at=datetime.now(timezone.utc)
-        await NotificationService(self.db).create(agreement.requester_user_id, NotificationType.AGREEMENT_READY_FOR_LEARNER,"Tutoring agreement ready for review","Your tutor has reviewed the proposed terms. Review and accept the agreement to confirm the booking.",{"agreement_id":str(agreement.id),"booking_id":str(agreement.booking_id)})
-        await self.db.commit(); await self.db.refresh(agreement); return agreement
+    async def tutor_accept(
+        self, user: User, agreement_id: uuid.UUID, payload: TutorScheduleAccept
+    ):
+        tutor_id = await self.db.scalar(
+            select(TutorProfile.id).where(TutorProfile.user_id == user.id)
+        )
+        agreement = await self.db.scalar(
+            select(TutoringAgreement)
+            .where(TutoringAgreement.id == agreement_id)
+            .with_for_update()
+        )
+        if agreement is None:
+            raise HTTPException(404, "Agreement not found.")
+        if tutor_id is None or agreement.tutor_profile_id != tutor_id:
+            raise HTTPException(403, "You are not the tutor for this agreement.")
+        if agreement.status not in {
+            AgreementStatus.PENDING_TUTOR_REVIEW,
+            AgreementStatus.CHANGES_REQUESTED,
+        }:
+            raise HTTPException(409, "This agreement is not awaiting tutor review.")
+
+        terms = dict(agreement.terms or {})
+        lesson_days = terms.get("lesson_days") or []
+        if not lesson_days:
+            raise HTTPException(
+                409, "The parent/learner must select preferred lesson days before tutor acceptance."
+            )
+
+        booking = await self.db.scalar(
+            select(LessonBooking)
+            .where(LessonBooking.id == agreement.booking_id)
+            .with_for_update()
+        )
+        if booking is None:
+            raise HTTPException(404, "The booking linked to this agreement no longer exists.")
+
+        # Choose the first requested lesson date on or after the contract start.
+        # The contract itself still starts on the parent's selected date.
+        lagos = timezone(timedelta(hours=1))
+        arrangement = None
+        if booking.monthly_arrangement_id:
+            from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
+            arrangement = await self.db.scalar(
+                select(MonthlyTutoringArrangement)
+                .where(MonthlyTutoringArrangement.id == booking.monthly_arrangement_id)
+                .with_for_update()
+            )
+        contract_start = arrangement.period_start if arrangement else booking.start_at.astimezone(lagos).date()
+        selected = set(lesson_days)
+        first_lesson_date = next(
+            (contract_start + timedelta(days=offset)
+             for offset in range(7)
+             if (contract_start + timedelta(days=offset)).strftime("%a").upper()[:3] in selected),
+            None,
+        )
+        if first_lesson_date is None:
+            raise HTTPException(422, "Select at least one valid recurring lesson day.")
+
+        start_hour, start_minute = map(int, payload.lesson_start_time.split(":"))
+        duration_minutes = booking.duration_minutes
+        end_local = datetime(
+            first_lesson_date.year, first_lesson_date.month, first_lesson_date.day,
+            start_hour, start_minute, tzinfo=lagos,
+        ) + timedelta(minutes=duration_minutes)
+        if end_local.date() != first_lesson_date:
+            raise HTTPException(422, "A recurring lesson must finish on the same day it starts.")
+        local_start = datetime(
+            first_lesson_date.year, first_lesson_date.month, first_lesson_date.day,
+            start_hour, start_minute, tzinfo=lagos,
+        )
+        start_at = local_start.astimezone(timezone.utc)
+        end_at = end_local.astimezone(timezone.utc)
+        if start_at <= datetime.now(timezone.utc):
+            raise HTTPException(422, "The first lesson date and time must be in the future.")
+        if arrangement and first_lesson_date > arrangement.period_end:
+            raise HTTPException(422, "No selected lesson day falls within the contract period.")
+
+        repo = BookingRepository(self.db)
+        await repo.lock_requester(booking.requester_user_id)
+        await repo.lock_tutor(booking.tutor_profile_id)
+        if await repo.has_tutor_conflict(booking.tutor_profile_id, start_at, end_at, exclude_booking_id=booking.id):
+            raise HTTPException(409, "Tutor is unavailable at the first proposed lesson time.")
+        if await repo.has_requester_conflict(booking.requester_user_id, start_at, end_at, exclude_booking_id=booking.id):
+            raise HTTPException(409, "Learner has another booking at the first proposed lesson time.")
+
+        booking.start_at = start_at
+        booking.end_at = end_at
+        booking.duration_minutes = duration_minutes
+        terms["start_at"] = start_at.isoformat()
+        terms["end_at"] = end_at.isoformat()
+        terms["duration_minutes"] = duration_minutes
+        terms["lesson_start_time"] = payload.lesson_start_time
+        terms["lesson_end_time"] = end_local.strftime("%H:%M")
+        terms["first_lesson_date"] = first_lesson_date.isoformat()
+        terms["schedule_timezone"] = "Africa/Lagos"
+        agreement.terms = terms
+        agreement.status = AgreementStatus.PENDING_LEARNER_APPROVAL
+        agreement.tutor_reviewed_at = datetime.now(timezone.utc)
+        if arrangement:
+            arrangement.preferred_lesson_days = lesson_days
+
+        await NotificationService(self.db).create(
+            agreement.requester_user_id,
+            NotificationType.AGREEMENT_READY_FOR_LEARNER,
+            "Tutoring agreement ready for review",
+            "Your tutor accepted your preferred lesson days and proposed recurring lesson times. Review and accept the schedule to enable payment.",
+            {"agreement_id": str(agreement.id), "booking_id": str(agreement.booking_id)},
+        )
+        await self.db.commit()
+        await self.db.refresh(agreement)
+        return agreement
 
     async def tutor_request_changes(self,user:User,agreement_id:uuid.UUID,payload:AgreementChangeRequest):
         tutor_id=await self.db.scalar(select(TutorProfile.id).where(TutorProfile.user_id==user.id))
@@ -193,6 +323,17 @@ class AgreementService:
         if start.tzinfo is None or start.utcoffset() is None: raise HTTPException(422,"The proposed start time must include a timezone.")
         start=start.astimezone(timezone.utc); end=start + timedelta(minutes=payload.duration_minutes)
         if start<=datetime.now(timezone.utc): raise HTTPException(422,"The proposed lesson time must be in the future.")
+        lagos_start = start.astimezone(timezone(timedelta(hours=1)))
+        lagos_end = end.astimezone(timezone(timedelta(hours=1)))
+        if lagos_start.strftime("%a").upper()[:3] not in payload.lesson_days:
+            raise HTTPException(422, "The proposed first lesson date must fall on one of the agreed lesson days.")
+        if lagos_start.strftime("%H:%M") != payload.lesson_start_time or lagos_end.strftime("%H:%M") != payload.lesson_end_time:
+            raise HTTPException(422, "The proposed booking time must match the agreed recurring lesson start and end times.")
+        if booking.monthly_arrangement_id:
+            from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
+            arrangement = await self.db.get(MonthlyTutoringArrangement, booking.monthly_arrangement_id)
+            if arrangement and not (arrangement.period_start <= lagos_start.date() <= arrangement.period_end):
+                raise HTTPException(422, "The proposed schedule must fall within the paid monthly tutoring period.")
         if request and request.tutoring_mode in {TutoringMode.IN_PERSON, TutoringMode.HYBRID}:
             if payload.location_id is None:
                 raise HTTPException(422,"A venue is required for in-person or hybrid tutoring.")
@@ -204,25 +345,104 @@ class AgreementService:
             from app.domain.tutoring_requests.services.tutoring_request_service import TutoringRequestService
             if tutor_profile is None or not await TutoringRequestService(self.db)._tutor_serves_location(tutor_profile, payload.location_id):
                 raise HTTPException(422,"The proposed venue is outside the tutor's registered service area.")
-        if request and request.tutoring_mode in {TutoringMode.ONLINE, TutoringMode.HYBRID} and payload.meeting_link and not payload.meeting_link.startswith(("https://", "http://")):
-            raise HTTPException(422,"The meeting link must begin with http:// or https://.")
+        # Meeting links are arranged separately after both parties accept
+        # the schedule; a counterproposal must not require a link.
+        meeting_link = None
         repo=BookingRepository(self.db)
         await repo.lock_requester(booking.requester_user_id); await repo.lock_tutor(booking.tutor_profile_id)
         if await repo.has_tutor_conflict(booking.tutor_profile_id,start,end,exclude_booking_id=booking.id): raise HTTPException(409,"Tutor is unavailable at the proposed time.")
         if await repo.has_requester_conflict(booking.requester_user_id,start,end,exclude_booking_id=booking.id): raise HTTPException(409,"Learner has another booking at the proposed time.")
         old_terms=agreement.terms
         booking.start_at=start; booking.end_at=end; booking.duration_minutes=payload.duration_minutes
-        booking.meeting_link=payload.meeting_link if request and request.tutoring_mode in {TutoringMode.ONLINE, TutoringMode.HYBRID} else None
+        # The active meeting link is assigned only when the tutor schedules
+        # the meet-and-greet; schedule negotiation never creates a second link.
+        booking.meeting_link = None
         booking.location_id=payload.location_id if request and request.tutoring_mode in {TutoringMode.IN_PERSON, TutoringMode.HYBRID} else None
         booking.lesson_notes=payload.lesson_notes
         from app.domain.locations.models.location import Location
         venue = await self.db.get(Location, booking.location_id) if booking.location_id else None
         new_terms = self._snapshot(booking)
         new_terms["venue"] = venue.name if venue else ("Online lesson" if booking.meeting_link else "Venue to be confirmed")
+        new_terms["lesson_days"] = payload.lesson_days
+        new_terms["lesson_start_time"] = payload.lesson_start_time
+        new_terms["lesson_end_time"] = payload.lesson_end_time
+        new_terms["schedule_timezone"] = "Africa/Lagos"
         agreement.revision += 1; agreement.revision_history=(agreement.revision_history or []) + [{"revision":agreement.revision-1,"terms":old_terms,"changed_at":datetime.now(timezone.utc).isoformat(),"changed_by":str(user.id),"reason":payload.notes}]
         agreement.terms=new_terms; agreement.tutor_notes=payload.notes; agreement.tutor_reviewed_at=datetime.now(timezone.utc); agreement.status=AgreementStatus.PENDING_LEARNER_APPROVAL
         await NotificationService(self.db).create(agreement.requester_user_id,NotificationType.AGREEMENT_READY_FOR_LEARNER,"Tutor proposed revised agreement terms","Your tutor proposed changes to the lesson schedule or arrangement. Review the updated agreement.",{"agreement_id":str(agreement.id),"booking_id":str(booking.id)})
         await self.db.commit(); await self.db.refresh(agreement); return agreement
+
+    async def schedule_meet_and_greet(
+        self, user: User, agreement_id: uuid.UUID, payload: MeetAndGreetUpdate
+    ):
+        tutor_id = await self.db.scalar(
+            select(TutorProfile.id).where(TutorProfile.user_id == user.id)
+        )
+        agreement = await self.db.scalar(
+            select(TutoringAgreement)
+            .where(TutoringAgreement.id == agreement_id)
+            .with_for_update()
+        )
+        if agreement is None:
+            raise HTTPException(404, "Agreement not found.")
+        if tutor_id is None or agreement.tutor_profile_id != tutor_id:
+            raise HTTPException(403, "Only the assigned tutor can schedule the meet and greet.")
+        if agreement.status != AgreementStatus.SIGNED:
+            raise HTTPException(409, "The tutoring schedule must be accepted by both parties before arranging the meet and greet.")
+        now = datetime.now(timezone.utc)
+        meet_at = payload.meet_greet_at.astimezone(timezone.utc)
+        if meet_at <= now:
+            raise HTTPException(422, "The meet-and-greet time must be in the future.")
+        booking = await self.db.scalar(
+            select(LessonBooking)
+            .where(LessonBooking.id == agreement.booking_id)
+            .with_for_update()
+        )
+        if booking is None:
+            raise HTTPException(404, "The booking linked to this agreement no longer exists.")
+        request = await self.db.get(TutoringRequest, agreement.tutoring_request_id)
+        arrangement = None
+        if booking.monthly_arrangement_id:
+            from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement, MonthlyArrangementStatus
+            arrangement = await self.db.scalar(
+                select(MonthlyTutoringArrangement)
+                .where(MonthlyTutoringArrangement.id == booking.monthly_arrangement_id)
+                .with_for_update()
+            )
+            if arrangement is None or arrangement.status != MonthlyArrangementStatus.ACTIVE:
+                raise HTTPException(409, "The parent/learner must complete payment before the meet and greet can be scheduled.")
+        paid_payment = await self.db.scalar(
+            select(Payment.id).where(
+                Payment.status == PaymentStatus.PAID,
+                Payment.booking_id == booking.id,
+            )
+        )
+        if paid_payment is None:
+            raise HTTPException(409, "A verified successful payment is required before the meet and greet can be scheduled.")
+        link = (payload.meeting_link or "").strip() or None
+        if request and request.tutoring_mode in {TutoringMode.ONLINE, TutoringMode.HYBRID} and not link:
+            raise HTTPException(422, "A valid meeting link is required for an online or hybrid meet and greet.")
+        if request and request.tutoring_mode == TutoringMode.IN_PERSON and link:
+            raise HTTPException(422, "Meeting links are not applicable to in-person tutoring.")
+        booking.meeting_link = link  # one canonical active link; progress logs may replace it later
+        if arrangement:
+            arrangement.meet_greet_at = meet_at
+        terms = dict(agreement.terms or {})
+        terms["meet_greet_at"] = meet_at.isoformat()
+        # Keep the meeting URL only on LessonBooking.meeting_link. Progress-log
+        # updates replace this same canonical field and retain their own history.
+        terms.pop("meeting_link", None)
+        agreement.terms = terms
+        await NotificationService(self.db).create(
+            agreement.requester_user_id,
+            NotificationType.AGREEMENT_READY_FOR_LEARNER,
+            "Meet and greet scheduled",
+            "Your tutor scheduled the meet and greet. Open your booking to view the meeting details.",
+            {"agreement_id": str(agreement.id), "booking_id": str(booking.id)},
+        )
+        await self.db.commit()
+        await self.db.refresh(agreement)
+        return agreement
 
     async def learner_decide(self,user:User,agreement_id:uuid.UUID,payload:AgreementLearnerDecision):
         agreement=await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id==agreement_id).with_for_update())
@@ -244,10 +464,24 @@ class AgreementService:
                 for admin in admins:
                     await notifications.create(admin.id, NotificationType.ADMIN_NEW_TUTORING_REQUEST, "Agreement declined after payment — refund review required", "The learner declined the tutoring agreement after payment. Review the payment and determine the appropriate refund action.", {"agreement_id": str(agreement.id), "booking_id": str(booking.id), "payment_id": str(paid_payment)})
         else:
+            terms = agreement.terms or {}
+            if not terms.get("lesson_days") or not terms.get("lesson_start_time") or not terms.get("lesson_end_time"):
+                raise HTTPException(409, "The tutor and learner must agree on recurring lesson days and times before signing.")
             if booking.start_at <= datetime.now(timezone.utc):
                 raise HTTPException(409,"This proposed lesson time has passed. Ask the tutor to revise the agreement.")
             agreement.status=AgreementStatus.SIGNED; agreement.learner_accepted_at=datetime.now(timezone.utc); agreement.learner_notes=payload.notes
-            booking.status=BookingStatus.CONFIRMED; booking.confirmed_at=datetime.now(timezone.utc)
+            # Schedule agreement unlocks checkout, but the booking is not confirmed
+            # or active until Paystack verifies a successful payment.
+            booking.status=BookingStatus.PENDING_CONFIRMATION; booking.confirmed_at=None
+            if booking.monthly_arrangement_id:
+                from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
+                arrangement = await self.db.scalar(
+                    select(MonthlyTutoringArrangement)
+                    .where(MonthlyTutoringArrangement.id == booking.monthly_arrangement_id)
+                    .with_for_update()
+                )
+                if arrangement:
+                    arrangement.preferred_lesson_days = list(terms.get("lesson_days") or [])
             if tutor_profile:
-                await notifications.create(tutor_profile.user_id,NotificationType.AGREEMENT_SIGNED,"Tutoring agreement accepted","The learner accepted the tutoring agreement. The booking is now confirmed.",{"agreement_id":str(agreement.id),"booking_id":str(booking.id)})
+                await notifications.create(tutor_profile.user_id,NotificationType.AGREEMENT_SIGNED,"Tutoring agreement accepted","The learner accepted the tutoring agreement. The schedule is agreed; the booking will be confirmed after successful payment.",{"agreement_id":str(agreement.id),"booking_id":str(booking.id)})
         await self.db.commit(); await self.db.refresh(agreement); return agreement

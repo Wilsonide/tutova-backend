@@ -19,10 +19,20 @@ class BookingCreate(BaseModel):
 
     start_at: datetime
     duration_minutes: int = Field(ge=30, le=240)
-    contract_months: int = Field(default=1, ge=1, le=3)
+    contract_months: int = Field(default=1, ge=1, le=2)
+    preferred_lesson_days: list[str] = Field(min_length=1, max_length=7)
     monthly_arrangement_id: uuid.UUID | None = None
     meeting_link: str | None = Field(default=None, max_length=1000)
     lesson_notes: str | None = Field(default=None, max_length=3000)
+
+    @model_validator(mode="after")
+    def validate_preferred_days(self):
+        allowed = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"}
+        normalized = [day.strip().upper() for day in self.preferred_lesson_days]
+        if len(set(normalized)) != len(normalized) or any(day not in allowed for day in normalized):
+            raise ValueError("Select one or more valid lesson days.")
+        self.preferred_lesson_days = normalized
+        return self
 
     @model_validator(mode="after")
     def validate_start_time(self):
@@ -46,7 +56,7 @@ class BookingCancel(BaseModel):
 
 class BookingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-    payment_required: bool = True
+    payment_required: bool = False
 
     id: uuid.UUID
     tutoring_request_id: uuid.UUID
@@ -96,6 +106,7 @@ class BookingResponse(BaseModel):
     tutor_profile_picture_url: str | None = None
     requester_name: str | None = None
     subject_name: str | None = None
+    tutoring_mode: str | None = None
 
 
 class BookingDispute(BaseModel):
@@ -103,9 +114,19 @@ class BookingDispute(BaseModel):
 
 
 class BookingAccept(BaseModel):
-    """Optional meeting link supplied by the tutor when accepting."""
+    """Legacy booking acceptance payload. New monthly schedules use agreements."""
 
     meeting_link: str | None = Field(default=None, max_length=1000)
+
+
+class TutorScheduleAccept(BaseModel):
+    """Tutor's recurring lesson start time for the learner's preferred days."""
+
+    lesson_start_time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class BookingMeetingLinkUpdate(BaseModel):
+    meeting_link: str = Field(min_length=8, max_length=1000)
 
 
 class AdminBookingReview(BaseModel):

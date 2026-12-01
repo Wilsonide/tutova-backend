@@ -32,6 +32,7 @@ from app.domain.tutors.models.tutor_profile import TutorProfile
 from app.domain.tutors.models.tutor_subject import tutor_subjects
 from app.domain.verification.models.tutor_verification import TutorVerification
 from app.domain.verification.models.tutor_referee import TutorReferee
+from app.domain.verification.models.tutor_onboarding_reminder import TutorOnboardingReminder
 
 __all__ = [
     "LearnerProfile",
@@ -54,6 +55,7 @@ __all__ = [
     "TutorRequestResponse",
     "TutorVerification",
     "TutorReferee",
+    "TutorOnboardingReminder",
     "TutoringRequest",
     "TutoringAgreement",
     "User",
