@@ -121,3 +121,34 @@ class TutorRequestDecisionResult(BaseModel):
     decision: TutorResponseDecision
     request_status: TutoringRequestStatus
     message: str
+
+
+class AdminTutoringRequestResponse(BaseModel):
+    """Administrator view with resolved names and request workflow details."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    requester_user_id: uuid.UUID
+    requester_name: str | None = None
+    requester_email: str | None = None
+    requester_phone: str | None = None
+    requester_role: str | None = None
+    learner_profile_id: uuid.UUID | None
+    subject_id: uuid.UUID
+    subject_name: str | None = None
+    location_id: uuid.UUID | None
+    location_name: str | None = None
+    tutoring_mode: TutoringMode
+    description: str
+    preferred_schedule: str | None
+    status: TutoringRequestStatus
+    selected_tutor_id: uuid.UUID | None
+    assigned_tutor_id: uuid.UUID | None
+    tutor_profile_id: uuid.UUID | None = None
+    tutor_name: str | None = None
+    tutor_profile_picture_url: str | None = None
+    selected_tutor_response: str | None = None
+    accepted_at: datetime | None
+    created_at: datetime
+    updated_at: datetime

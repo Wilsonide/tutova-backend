@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import (
     BaseModel,
@@ -107,6 +107,22 @@ class BookingResponse(BaseModel):
     requester_name: str | None = None
     subject_name: str | None = None
     tutoring_mode: str | None = None
+    location_name: str | None = None
+    requester_email: str | None = None
+    requester_phone: str | None = None
+    contract_start_date: date | None = None
+    contract_end_date: date | None = None
+    contract_months: int | None = None
+    monthly_fee_minor: int | None = None
+    arrangement_status: str | None = None
+    preferred_lesson_days: list[str] = Field(default_factory=list)
+    agreement_id: uuid.UUID | None = None
+    agreement_status: str | None = None
+    agreement_revision: int | None = None
+    agreement_terms: dict | None = None
+    meet_greet_at: datetime | None = None
+    payment_status: str | None = None
+    payment_amount_minor: int | None = None
 
 
 class BookingDispute(BaseModel):

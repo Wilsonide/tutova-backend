@@ -37,6 +37,7 @@ from app.domain.tutoring_requests.schemas.matching_tutor import (
 from app.domain.tutoring_requests.schemas.tutoring_request import (
     TutoringRequestCreate,
     TutoringRequestResponse,
+    AdminTutoringRequestResponse,
     TutorMatchingRequestResponse,
     TutorRequestDecisionResult,
 )
@@ -414,8 +415,8 @@ class TutoringRequestService:
             await self.requests.rollback()
             raise
 
-    async def list_admin_requests(self) -> list[TutoringRequest]:
-        return list(
+    async def list_admin_requests(self) -> list[AdminTutoringRequestResponse]:
+        requests = list(
             (
                 await self.db.scalars(
                     select(TutoringRequest)
@@ -423,11 +424,66 @@ class TutoringRequestService:
                         selectinload(TutoringRequest.requester),
                         selectinload(TutoringRequest.subject),
                         selectinload(TutoringRequest.location),
+                        selectinload(TutoringRequest.selected_tutor).selectinload(TutorProfile.user),
+                        selectinload(TutoringRequest.assigned_tutor).selectinload(TutorProfile.user),
                     )
                     .order_by(TutoringRequest.created_at.desc())
                 )
             ).all()
         )
+        rows: list[AdminTutoringRequestResponse] = []
+        response_models = []
+        if requests:
+            response_models = list((await self.db.scalars(
+                select(TutorRequestResponseModel).where(
+                    TutorRequestResponseModel.tutoring_request_id.in_([r.id for r in requests])
+                )
+            )).all())
+        response_by_pair = {
+            (item.tutoring_request_id, item.tutor_profile_id): item
+            for item in response_models
+        }
+        from app.core.cloudinary_service import get_tutor_profile_picture_url
+
+        for request in requests:
+            requester = request.requester
+            tutor = request.assigned_tutor or request.selected_tutor
+            tutor_user = tutor.user if tutor else None
+            tutor_response = (
+                response_by_pair.get((request.id, request.selected_tutor_id))
+                if request.selected_tutor_id else None
+            )
+            picture_url = (
+                get_tutor_profile_picture_url(tutor.profile_picture_key)
+                if tutor and tutor.profile_picture_key else None
+            )
+            rows.append(AdminTutoringRequestResponse(
+                id=request.id,
+                requester_user_id=request.requester_user_id,
+                requester_name=(f"{requester.first_name} {requester.last_name}".strip() if requester else None),
+                requester_email=requester.email if requester else None,
+                requester_phone=requester.phone_number if requester else None,
+                requester_role=(getattr(requester.role, "value", requester.role) if requester else None),
+                learner_profile_id=request.learner_profile_id,
+                subject_id=request.subject_id,
+                subject_name=request.subject.name if request.subject else None,
+                location_id=request.location_id,
+                location_name=request.location.name if request.location else None,
+                tutoring_mode=request.tutoring_mode,
+                description=request.description,
+                preferred_schedule=request.preferred_schedule,
+                status=request.status,
+                selected_tutor_id=request.selected_tutor_id,
+                assigned_tutor_id=request.assigned_tutor_id,
+                tutor_profile_id=tutor.id if tutor else None,
+                tutor_name=(f"{tutor_user.first_name} {tutor_user.last_name}".strip() if tutor_user else None),
+                tutor_profile_picture_url=picture_url,
+                selected_tutor_response=(tutor_response.decision.value if tutor_response else None),
+                accepted_at=request.accepted_at,
+                created_at=request.created_at,
+                updated_at=request.updated_at,
+            ))
+        return rows
 
     async def list_my_requests(
         self,

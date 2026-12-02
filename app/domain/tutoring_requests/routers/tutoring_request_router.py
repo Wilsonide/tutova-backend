@@ -12,6 +12,7 @@ from app.domain.tutoring_requests.schemas.matching_tutor import MatchingTutorRes
 from app.domain.tutoring_requests.schemas.tutoring_request import (
     TutoringRequestCreate,
     TutoringRequestResponse,
+    AdminTutoringRequestResponse,
     TutorMatchingRequestResponse,
     TutorRequestDecision,
     TutorRequestDecisionResult,
@@ -189,6 +190,6 @@ async def select_tutor_for_request(
     )
 
 
-@router.get("/admin", response_model=list[TutoringRequestResponse])
+@router.get("/admin", response_model=list[AdminTutoringRequestResponse])
 async def list_all_tutoring_requests(_: RequireBookingAdmin, db: DBSession):
     return await TutoringRequestService(db).list_admin_requests()
