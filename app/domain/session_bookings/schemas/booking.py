@@ -120,9 +120,23 @@ class BookingAccept(BaseModel):
 
 
 class TutorScheduleAccept(BaseModel):
-    """Tutor's recurring lesson start time for the learner's preferred days."""
+    """Tutor's independent proposal for the first lesson and recurring schedule."""
 
+    start_at: datetime
+    duration_minutes: int | None = Field(default=None, ge=30, le=240)
+    lesson_days: list[str] = Field(min_length=1, max_length=7)
     lesson_start_time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+    @model_validator(mode="after")
+    def validate_schedule(self):
+        if self.start_at.tzinfo is None or self.start_at.utcoffset() is None:
+            raise ValueError("The first lesson date and time must include a timezone.")
+        allowed = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"}
+        normalized = [day.strip().upper() for day in self.lesson_days]
+        if len(set(normalized)) != len(normalized) or any(day not in allowed for day in normalized):
+            raise ValueError("Select one or more valid recurring lesson days.")
+        self.lesson_days = normalized
+        return self
 
 
 class BookingMeetingLinkUpdate(BaseModel):

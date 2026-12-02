@@ -123,7 +123,7 @@ class MonthlyTutoringArrangement(
     commission_schedule: Mapped[list[dict]] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]"
     )
-    # Parent/learner's preferred recurring lesson days, agreed during booking review.
+    # Agreed recurring lesson days. Parent preferences are initial suggestions; the tutor's approved proposal replaces them.
     preferred_lesson_days: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]"
     )

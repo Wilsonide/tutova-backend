@@ -219,11 +219,6 @@ class AgreementService:
             raise HTTPException(409, "This agreement is not awaiting tutor review.")
 
         terms = dict(agreement.terms or {})
-        lesson_days = terms.get("lesson_days") or []
-        if not lesson_days:
-            raise HTTPException(
-                409, "The parent/learner must select preferred lesson days before tutor acceptance."
-            )
 
         booking = await self.db.scalar(
             select(LessonBooking)
@@ -233,8 +228,9 @@ class AgreementService:
         if booking is None:
             raise HTTPException(404, "The booking linked to this agreement no longer exists.")
 
-        # Choose the first requested lesson date on or after the contract start.
-        # The contract itself still starts on the parent's selected date.
+        # The tutor controls the proposed first lesson independently from the
+        # recurring days and recurring start time. Parent preferences are not
+        # used as validation constraints.
         lagos = timezone(timedelta(hours=1))
         arrangement = None
         if booking.monthly_arrangement_id:
@@ -244,35 +240,28 @@ class AgreementService:
                 .where(MonthlyTutoringArrangement.id == booking.monthly_arrangement_id)
                 .with_for_update()
             )
-        contract_start = arrangement.period_start if arrangement else booking.start_at.astimezone(lagos).date()
-        selected = set(lesson_days)
-        first_lesson_date = next(
-            (contract_start + timedelta(days=offset)
-             for offset in range(7)
-             if (contract_start + timedelta(days=offset)).strftime("%a").upper()[:3] in selected),
-            None,
-        )
-        if first_lesson_date is None:
-            raise HTTPException(422, "Select at least one valid recurring lesson day.")
 
-        start_hour, start_minute = map(int, payload.lesson_start_time.split(":"))
-        duration_minutes = booking.duration_minutes
-        end_local = datetime(
-            first_lesson_date.year, first_lesson_date.month, first_lesson_date.day,
-            start_hour, start_minute, tzinfo=lagos,
-        ) + timedelta(minutes=duration_minutes)
-        if end_local.date() != first_lesson_date:
-            raise HTTPException(422, "A recurring lesson must finish on the same day it starts.")
-        local_start = datetime(
-            first_lesson_date.year, first_lesson_date.month, first_lesson_date.day,
-            start_hour, start_minute, tzinfo=lagos,
-        )
-        start_at = local_start.astimezone(timezone.utc)
-        end_at = end_local.astimezone(timezone.utc)
+        first_start_local = payload.start_at.astimezone(lagos)
+        duration_minutes = payload.duration_minutes or booking.duration_minutes
+        first_end_local = first_start_local + timedelta(minutes=duration_minutes)
+        if first_end_local.date() != first_start_local.date():
+            raise HTTPException(422, "The first lesson must finish on the same day it starts.")
+        start_at = first_start_local.astimezone(timezone.utc)
+        end_at = first_end_local.astimezone(timezone.utc)
         if start_at <= datetime.now(timezone.utc):
             raise HTTPException(422, "The first lesson date and time must be in the future.")
-        if arrangement and first_lesson_date > arrangement.period_end:
-            raise HTTPException(422, "No selected lesson day falls within the contract period.")
+        if arrangement and not (
+            arrangement.period_start <= first_start_local.date() <= arrangement.period_end
+        ):
+            raise HTTPException(422, "The first lesson must fall within the tutoring contract period.")
+
+        start_hour, start_minute = map(int, payload.lesson_start_time.split(":"))
+        recurring_end_minutes = start_hour * 60 + start_minute + duration_minutes
+        if recurring_end_minutes >= 24 * 60:
+            raise HTTPException(422, "A recurring lesson must finish on the same day it starts.")
+        recurring_end_time = (
+            f"{recurring_end_minutes // 60:02d}:{recurring_end_minutes % 60:02d}"
+        )
 
         repo = BookingRepository(self.db)
         await repo.lock_requester(booking.requester_user_id)
@@ -288,21 +277,24 @@ class AgreementService:
         terms["start_at"] = start_at.isoformat()
         terms["end_at"] = end_at.isoformat()
         terms["duration_minutes"] = duration_minutes
+        terms["first_lesson_date"] = first_start_local.date().isoformat()
+        terms["first_lesson_start_time"] = first_start_local.strftime("%H:%M")
+        terms["first_lesson_end_time"] = first_end_local.strftime("%H:%M")
+        terms["lesson_days"] = payload.lesson_days
         terms["lesson_start_time"] = payload.lesson_start_time
-        terms["lesson_end_time"] = end_local.strftime("%H:%M")
-        terms["first_lesson_date"] = first_lesson_date.isoformat()
+        terms["lesson_end_time"] = recurring_end_time
         terms["schedule_timezone"] = "Africa/Lagos"
         agreement.terms = terms
         agreement.status = AgreementStatus.PENDING_LEARNER_APPROVAL
         agreement.tutor_reviewed_at = datetime.now(timezone.utc)
         if arrangement:
-            arrangement.preferred_lesson_days = lesson_days
+            arrangement.preferred_lesson_days = payload.lesson_days
 
         await NotificationService(self.db).create(
             agreement.requester_user_id,
             NotificationType.AGREEMENT_READY_FOR_LEARNER,
             "Tutoring agreement ready for review",
-            "Your tutor accepted your preferred lesson days and proposed recurring lesson times. Review and accept the schedule to enable payment.",
+            "Your tutor proposed the first lesson date and time, plus independent recurring lesson days and times. Review and accept the schedule to enable payment.",
             {"agreement_id": str(agreement.id), "booking_id": str(agreement.booking_id)},
         )
         await self.db.commit()
@@ -325,10 +317,8 @@ class AgreementService:
         if start<=datetime.now(timezone.utc): raise HTTPException(422,"The proposed lesson time must be in the future.")
         lagos_start = start.astimezone(timezone(timedelta(hours=1)))
         lagos_end = end.astimezone(timezone(timedelta(hours=1)))
-        if lagos_start.strftime("%a").upper()[:3] not in payload.lesson_days:
-            raise HTTPException(422, "The proposed first lesson date must fall on one of the agreed lesson days.")
-        if lagos_start.strftime("%H:%M") != payload.lesson_start_time or lagos_end.strftime("%H:%M") != payload.lesson_end_time:
-            raise HTTPException(422, "The proposed booking time must match the agreed recurring lesson start and end times.")
+        if lagos_end.date() != lagos_start.date():
+            raise HTTPException(422, "The first lesson must finish on the same day it starts.")
         if booking.monthly_arrangement_id:
             from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
             arrangement = await self.db.get(MonthlyTutoringArrangement, booking.monthly_arrangement_id)
@@ -366,6 +356,9 @@ class AgreementService:
         new_terms["lesson_days"] = payload.lesson_days
         new_terms["lesson_start_time"] = payload.lesson_start_time
         new_terms["lesson_end_time"] = payload.lesson_end_time
+        new_terms["first_lesson_date"] = lagos_start.date().isoformat()
+        new_terms["first_lesson_start_time"] = lagos_start.strftime("%H:%M")
+        new_terms["first_lesson_end_time"] = lagos_end.strftime("%H:%M")
         new_terms["schedule_timezone"] = "Africa/Lagos"
         agreement.revision += 1; agreement.revision_history=(agreement.revision_history or []) + [{"revision":agreement.revision-1,"terms":old_terms,"changed_at":datetime.now(timezone.utc).isoformat(),"changed_by":str(user.id),"reason":payload.notes}]
         agreement.terms=new_terms; agreement.tutor_notes=payload.notes; agreement.tutor_reviewed_at=datetime.now(timezone.utc); agreement.status=AgreementStatus.PENDING_LEARNER_APPROVAL

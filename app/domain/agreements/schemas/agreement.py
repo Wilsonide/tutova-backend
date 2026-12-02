@@ -1,4 +1,5 @@
 import uuid
+from urllib.parse import urlsplit
 from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.domain.agreements.models.tutoring_agreement import AgreementStatus
@@ -22,6 +23,12 @@ class AgreementChangeRequest(BaseModel):
         if len(set(normalized)) != len(normalized) or any(day not in allowed for day in normalized):
             raise ValueError("Select one or more valid weekdays.")
         return normalized
+
+    @model_validator(mode="after")
+    def validate_start_at_timezone(self):
+        if self.start_at.tzinfo is None or self.start_at.utcoffset() is None:
+            raise ValueError("The first lesson date and time must include a timezone.")
+        return self
 
     @model_validator(mode="after")
     def validate_time_range(self):
