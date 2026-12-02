@@ -1,4 +1,5 @@
 import uuid
+import asyncio
 from urllib.parse import urlsplit
 from datetime import datetime, timezone, timedelta
 from fastapi import HTTPException
@@ -7,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.domain.authentication.models.user import User, UserRole
 from app.domain.agreements.models.tutoring_agreement import TutoringAgreement, AgreementStatus
-from app.domain.agreements.schemas.agreement import AgreementChangeRequest, AgreementLearnerDecision, MeetAndGreetUpdate
+from app.domain.agreements.schemas.agreement import AgreementChangeRequest, AgreementLearnerDecision, LearnerScheduleProposal, MeetAndGreetUpdate
 from app.domain.session_bookings.schemas.booking import TutorScheduleAccept
 from app.domain.notifications.models.notification import NotificationType
 from app.domain.notifications.services.notification_service import NotificationService
@@ -20,6 +21,33 @@ from app.domain.tutoring_requests.models.tutoring_request import TutoringRequest
 
 class AgreementService:
     def __init__(self, db: AsyncSession): self.db=db
+
+    async def _send_agreement_email(
+        self, agreement: TutoringAgreement, actor: User, event: str,
+        audience: str, notes: str | None = None,
+    ) -> None:
+        """Send negotiation emails after commit; delivery failures never undo state changes."""
+        from app.core.email_service import send_agreement_update_email
+
+        requester = await self.db.get(User, agreement.requester_user_id)
+        tutor_profile = await self.db.scalar(
+            select(TutorProfile).options(selectinload(TutorProfile.user))
+            .where(TutorProfile.id == agreement.tutor_profile_id)
+        )
+        tutor_user = tutor_profile.user if tutor_profile else None
+        actor_name = f"{actor.first_name} {actor.last_name}".strip() or "A Tutova user"
+        recipients = []
+        if audience in {"LEARNER", "BOTH"} and requester:
+            recipients.append((requester.email, requester.first_name))
+        if audience in {"TUTOR", "BOTH"} and tutor_user:
+            recipients.append((tutor_user.email, tutor_user.first_name))
+
+        for email, recipient_name in recipients:
+            if email:
+                await asyncio.to_thread(
+                    send_agreement_update_email, email, recipient_name, actor_name,
+                    event, str(agreement.id), dict(agreement.terms or {}), notes,
+                )
 
     @staticmethod
     def _snapshot(booking: LessonBooking) -> dict:
@@ -219,6 +247,8 @@ class AgreementService:
             raise HTTPException(409, "This agreement is not awaiting tutor review.")
 
         terms = dict(agreement.terms or {})
+        previous_terms = dict(terms)
+        is_counterproposal = bool(terms.get("lesson_start_time") and terms.get("lesson_end_time"))
 
         booking = await self.db.scalar(
             select(LessonBooking)
@@ -284,6 +314,16 @@ class AgreementService:
         terms["lesson_start_time"] = payload.lesson_start_time
         terms["lesson_end_time"] = recurring_end_time
         terms["schedule_timezone"] = "Africa/Lagos"
+        if is_counterproposal:
+            agreement.revision_history = (agreement.revision_history or []) + [{
+                "revision": agreement.revision,
+                "terms": previous_terms,
+                "changed_at": datetime.now(timezone.utc).isoformat(),
+                "changed_by": str(user.id),
+                "reason": "Tutor counterproposal",
+                "proposed_by": "TUTOR",
+            }]
+            agreement.revision += 1
         agreement.terms = terms
         agreement.status = AgreementStatus.PENDING_LEARNER_APPROVAL
         agreement.tutor_reviewed_at = datetime.now(timezone.utc)
@@ -299,6 +339,10 @@ class AgreementService:
         )
         await self.db.commit()
         await self.db.refresh(agreement)
+        await self._send_agreement_email(
+            agreement, user, "COUNTERPROPOSAL" if is_counterproposal else "PROPOSAL",
+            "LEARNER",
+        )
         return agreement
 
     async def tutor_request_changes(self,user:User,agreement_id:uuid.UUID,payload:AgreementChangeRequest):
@@ -363,7 +407,134 @@ class AgreementService:
         agreement.revision += 1; agreement.revision_history=(agreement.revision_history or []) + [{"revision":agreement.revision-1,"terms":old_terms,"changed_at":datetime.now(timezone.utc).isoformat(),"changed_by":str(user.id),"reason":payload.notes}]
         agreement.terms=new_terms; agreement.tutor_notes=payload.notes; agreement.tutor_reviewed_at=datetime.now(timezone.utc); agreement.status=AgreementStatus.PENDING_LEARNER_APPROVAL
         await NotificationService(self.db).create(agreement.requester_user_id,NotificationType.AGREEMENT_READY_FOR_LEARNER,"Tutor proposed revised agreement terms","Your tutor proposed changes to the lesson schedule or arrangement. Review the updated agreement.",{"agreement_id":str(agreement.id),"booking_id":str(booking.id)})
-        await self.db.commit(); await self.db.refresh(agreement); return agreement
+        await self.db.commit()
+        await self.db.refresh(agreement)
+        await self._send_agreement_email(agreement, user, "PROPOSAL", "LEARNER", payload.notes)
+        return agreement
+
+    async def learner_counterproposal(self, user: User, agreement_id: uuid.UUID, payload: LearnerScheduleProposal):
+        agreement = await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id == agreement_id).with_for_update())
+        if agreement is None:
+            raise HTTPException(404, "Agreement not found.")
+        if agreement.requester_user_id != user.id:
+            raise HTTPException(403, "You are not authorised to revise this agreement.")
+        if agreement.status != AgreementStatus.PENDING_LEARNER_APPROVAL:
+            raise HTTPException(409, "This agreement is not awaiting your response.")
+        booking = await self.db.scalar(select(LessonBooking).where(LessonBooking.id == agreement.booking_id).with_for_update())
+        if booking is None:
+            raise HTTPException(404, "The booking linked to this agreement no longer exists.")
+        lagos = timezone(timedelta(hours=1))
+        local_start = payload.start_at.astimezone(lagos)
+        end_local = local_start + timedelta(minutes=payload.duration_minutes)
+        if local_start <= datetime.now(lagos):
+            raise HTTPException(422, "The first lesson date and time must be in the future.")
+        if end_local.date() != local_start.date():
+            raise HTTPException(422, "The first lesson must finish on the same day it starts.")
+        if booking.monthly_arrangement_id:
+            from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
+            arrangement = await self.db.get(MonthlyTutoringArrangement, booking.monthly_arrangement_id)
+            if arrangement and not (arrangement.period_start <= local_start.date() <= arrangement.period_end):
+                raise HTTPException(422, "The proposed first lesson must fall within the tutoring contract period.")
+        start_utc, end_utc = local_start.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+        hour, minute = map(int, payload.lesson_start_time.split(":"))
+        recurring_end = hour * 60 + minute + payload.duration_minutes
+        if recurring_end >= 1440:
+            raise HTTPException(422, "A recurring lesson must finish on the same day it starts.")
+        repo = BookingRepository(self.db)
+        await repo.lock_requester(booking.requester_user_id)
+        await repo.lock_tutor(booking.tutor_profile_id)
+        if await repo.has_tutor_conflict(booking.tutor_profile_id, start_utc, end_utc, exclude_booking_id=booking.id):
+            raise HTTPException(409, "The tutor is unavailable at the proposed first lesson time.")
+        if await repo.has_requester_conflict(booking.requester_user_id, start_utc, end_utc, exclude_booking_id=booking.id):
+            raise HTTPException(409, "The learner has another booking at the proposed first lesson time.")
+        old_terms = dict(agreement.terms or {})
+        booking.start_at, booking.end_at, booking.duration_minutes = start_utc, end_utc, payload.duration_minutes
+        booking.meeting_link = None
+        terms = dict(old_terms)
+        terms.update({
+            "start_at": start_utc.isoformat(), "end_at": end_utc.isoformat(),
+            "duration_minutes": payload.duration_minutes,
+            "first_lesson_date": local_start.date().isoformat(),
+            "first_lesson_start_time": local_start.strftime("%H:%M"),
+            "first_lesson_end_time": end_local.strftime("%H:%M"),
+            "lesson_days": payload.lesson_days,
+            "lesson_start_time": payload.lesson_start_time,
+            "lesson_end_time": f"{recurring_end // 60:02d}:{recurring_end % 60:02d}",
+            "schedule_timezone": "Africa/Lagos",
+        })
+        agreement.revision_history = (agreement.revision_history or []) + [{
+            "revision": agreement.revision, "terms": old_terms,
+            "changed_at": datetime.now(timezone.utc).isoformat(),
+            "changed_by": str(user.id), "reason": payload.notes, "proposed_by": "LEARNER",
+        }]
+        agreement.revision += 1
+        agreement.terms = terms
+        agreement.learner_notes = payload.notes
+        agreement.status = AgreementStatus.PENDING_TUTOR_REVIEW
+        agreement.learner_accepted_at = None
+        tutor = await self.db.get(TutorProfile, agreement.tutor_profile_id)
+        if tutor:
+            await NotificationService(self.db).create(tutor.user_id, NotificationType.AGREEMENT_READY_FOR_LEARNER,
+                "Learner sent a schedule counterproposal", "Review the learner's revised first lesson and recurring schedule. Accept it or send another proposal.",
+                {"agreement_id": str(agreement.id), "booking_id": str(booking.id)})
+        await self.db.commit()
+        await self.db.refresh(agreement)
+        await self._send_agreement_email(
+            agreement, user, "COUNTERPROPOSAL", "TUTOR", payload.notes
+        )
+        return agreement
+
+    async def tutor_decide(self, user: User, agreement_id: uuid.UUID, decision: str, notes: str | None = None):
+        tutor_id = await self.db.scalar(select(TutorProfile.id).where(TutorProfile.user_id == user.id))
+        agreement = await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id == agreement_id).with_for_update())
+        if agreement is None:
+            raise HTTPException(404, "Agreement not found.")
+        if tutor_id is None or agreement.tutor_profile_id != tutor_id:
+            raise HTTPException(403, "You are not authorised to decide on this agreement.")
+        if decision == "ACCEPT" and agreement.status != AgreementStatus.PENDING_TUTOR_REVIEW:
+            raise HTTPException(409, "This agreement is not awaiting tutor review.")
+        if decision == "CANCEL" and agreement.status not in {AgreementStatus.PENDING_TUTOR_REVIEW, AgreementStatus.PENDING_LEARNER_APPROVAL}:
+            raise HTTPException(409, "This agreement is no longer open for cancellation.")
+        booking = await self.db.scalar(select(LessonBooking).where(LessonBooking.id == agreement.booking_id).with_for_update())
+        if booking is None:
+            raise HTTPException(404, "The booking linked to this agreement no longer exists.")
+        if decision == "CANCEL":
+            agreement.status = AgreementStatus.CANCELLED
+            agreement.tutor_notes = notes
+            booking.status = BookingStatus.CANCELLED
+            booking.cancelled_at = datetime.now(timezone.utc)
+            booking.cancellation_reason = notes or "Tutor cancelled during schedule negotiation."
+            await NotificationService(self.db).create(agreement.requester_user_id, NotificationType.BOOKING_DECLINED,
+                "Tutor cancelled schedule negotiation", "The tutor cancelled this tutoring arrangement before an agreement was reached.",
+                {"agreement_id": str(agreement.id), "booking_id": str(booking.id)})
+        elif decision == "ACCEPT":
+            terms = agreement.terms or {}
+            if not terms.get("lesson_days") or not terms.get("lesson_start_time") or not terms.get("lesson_end_time"):
+                raise HTTPException(409, "A complete recurring schedule is required before acceptance.")
+            if booking.start_at <= datetime.now(timezone.utc):
+                raise HTTPException(409, "The proposed first lesson has passed. Submit a revised proposal.")
+            agreement.status = AgreementStatus.SIGNED
+            agreement.tutor_reviewed_at = datetime.now(timezone.utc)
+            agreement.learner_accepted_at = datetime.now(timezone.utc)
+            booking.status = BookingStatus.PENDING_CONFIRMATION
+            booking.confirmed_at = None
+            if booking.monthly_arrangement_id:
+                from app.domain.session_bookings.models.monthly_arrangement import MonthlyTutoringArrangement
+                arrangement = await self.db.get(MonthlyTutoringArrangement, booking.monthly_arrangement_id)
+                if arrangement:
+                    arrangement.preferred_lesson_days = list(terms.get("lesson_days") or [])
+            await NotificationService(self.db).create(agreement.requester_user_id, NotificationType.AGREEMENT_SIGNED,
+                "Tutor accepted your counterproposal", "Both parties have agreed to the tutoring schedule. Payment is now available.",
+                {"agreement_id": str(agreement.id), "booking_id": str(booking.id)})
+        else:
+            raise HTTPException(422, "Choose ACCEPT or CANCEL.")
+        await self.db.commit()
+        await self.db.refresh(agreement)
+        await self._send_agreement_email(
+            agreement, user, "CANCELLED" if decision == "CANCEL" else "AGREED",
+            "BOTH", notes,
+        )
+        return agreement
 
     async def schedule_meet_and_greet(
         self, user: User, agreement_id: uuid.UUID, payload: MeetAndGreetUpdate
@@ -441,7 +612,10 @@ class AgreementService:
         agreement=await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id==agreement_id).with_for_update())
         if agreement is None: raise HTTPException(404,"Agreement not found.")
         if agreement.requester_user_id!=user.id: raise HTTPException(403,"You are not authorised to decide on this agreement.")
-        if agreement.status!=AgreementStatus.PENDING_LEARNER_APPROVAL: raise HTTPException(409,"This agreement is not awaiting your approval.")
+        if payload.decision == "ACCEPT" and agreement.status != AgreementStatus.PENDING_LEARNER_APPROVAL:
+            raise HTTPException(409,"This agreement is not awaiting your approval.")
+        if payload.decision == "CANCEL" and agreement.status not in {AgreementStatus.PENDING_TUTOR_REVIEW, AgreementStatus.PENDING_LEARNER_APPROVAL}:
+            raise HTTPException(409,"This agreement is no longer open for cancellation.")
         booking=await self.db.scalar(select(LessonBooking).where(LessonBooking.id==agreement.booking_id).with_for_update())
         if booking is None:
             raise HTTPException(404,"The booking linked to this agreement no longer exists.")
@@ -450,6 +624,10 @@ class AgreementService:
         if payload.decision=="CANCEL":
             agreement.status=AgreementStatus.CANCELLED; agreement.learner_notes=payload.notes
             booking.status=BookingStatus.CANCELLED; booking.cancelled_at=datetime.now(timezone.utc); booking.cancellation_reason=payload.notes or "Learner declined the tutoring agreement."
+            if tutor_profile:
+                await notifications.create(tutor_profile.user_id, NotificationType.BOOKING_DECLINED,
+                    "Learner cancelled schedule negotiation", "The parent/learner cancelled this tutoring arrangement before an agreement was reached.",
+                    {"agreement_id": str(agreement.id), "booking_id": str(booking.id)})
             paid_payment = await self.db.scalar(select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == PaymentStatus.PAID))
             if paid_payment is not None:
                 from app.domain.authentication.models.user import UserRole, UserStatus
@@ -477,4 +655,11 @@ class AgreementService:
                     arrangement.preferred_lesson_days = list(terms.get("lesson_days") or [])
             if tutor_profile:
                 await notifications.create(tutor_profile.user_id,NotificationType.AGREEMENT_SIGNED,"Tutoring agreement accepted","The learner accepted the tutoring agreement. The schedule is agreed; the booking will be confirmed after successful payment.",{"agreement_id":str(agreement.id),"booking_id":str(booking.id)})
-        await self.db.commit(); await self.db.refresh(agreement); return agreement
+        await self.db.commit()
+        await self.db.refresh(agreement)
+        await self._send_agreement_email(
+            agreement, user,
+            "CANCELLED" if payload.decision == "CANCEL" else "AGREED",
+            "BOTH", payload.notes,
+        )
+        return agreement

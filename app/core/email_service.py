@@ -336,3 +336,76 @@ def send_tutor_onboarding_reminder(
             "For assistance, contact hello@tutova.ng."
         ),
     )
+
+
+def send_agreement_update_email(
+    recipient: str,
+    recipient_name: str,
+    actor_name: str,
+    event: str,
+    agreement_id: str,
+    terms: dict | None = None,
+    notes: str | None = None,
+) -> None:
+    """Send a branded email whenever a tutoring schedule negotiation changes."""
+    terms = terms or {}
+    event = event.upper()
+    if event == "PROPOSAL":
+        subject = "Tutova: a tutoring schedule proposal needs your review"
+        heading = f"{actor_name} has proposed or revised the tutoring schedule."
+        action = "Please sign in to review the proposal. You can accept it or send a counterproposal."
+    elif event == "COUNTERPROPOSAL":
+        subject = "Tutova: a schedule counterproposal needs your review"
+        heading = f"{actor_name} has sent a counterproposal for the tutoring schedule."
+        action = "Please review the new terms. You can accept them or send another counterproposal."
+    elif event == "AGREED":
+        subject = "Tutova: your tutoring schedule has been agreed"
+        heading = "Both parties have accepted the tutoring schedule."
+        action = "The schedule is agreed. Sign in to continue to the next booking and payment step."
+    elif event == "CANCELLED":
+        subject = "Tutova: tutoring schedule negotiation cancelled"
+        heading = f"{actor_name} cancelled the schedule negotiation."
+        action = "The proposed tutoring arrangement is now closed. Sign in to view the booking details."
+    else:
+        subject = "Tutova: update to your tutoring schedule"
+        heading = f"There is an update to your tutoring schedule from {actor_name}."
+        action = "Sign in to your Tutova account to review the latest status."
+
+    days = terms.get("lesson_days") or []
+    day_text = ", ".join(str(day).title() for day in days) if days else "Not specified"
+    first_date = terms.get("first_lesson_date") or ""
+    first_time = terms.get("first_lesson_start_time") or ""
+    recurring_start = terms.get("lesson_start_time") or ""
+    recurring_end = terms.get("lesson_end_time") or ""
+    duration = terms.get("duration_minutes")
+
+    def _friendly_time(value: str) -> str:
+        try:
+            return datetime.strptime(value, "%H:%M").strftime("%I:%M %p").lstrip("0")
+        except (TypeError, ValueError):
+            return value
+
+    try:
+        first_date = datetime.strptime(first_date, "%Y-%m-%d").strftime("%A, %d %B %Y")
+    except (TypeError, ValueError):
+        pass
+    first_time = _friendly_time(first_time)
+    recurring_start = _friendly_time(recurring_start)
+    recurring_end = _friendly_time(recurring_end)
+    details = [
+        f"First lesson: {first_date} at {first_time} WAT" if first_date or first_time else None,
+        f"Recurring days: {day_text}",
+        f"Recurring time: {recurring_start}–{recurring_end} WAT" if recurring_start or recurring_end else None,
+        f"Lesson duration: {duration} minutes" if duration else None,
+    ]
+    details_text = "\n".join(item for item in details if item)
+    notes_text = f"\n\nMessage: {notes}" if notes else ""
+    _send_email(
+        recipient,
+        subject,
+        (
+            f"Hello {recipient_name or 'there'},\n\n{heading}\n\n{details_text}\n\n"
+            f"{action}{notes_text}\n\nAgreement reference: {agreement_id}\n"
+            f"Review your agreement: {_frontend_url('/agreements')}\n\nThe Tutova Team"
+        ),
+    )

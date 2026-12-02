@@ -36,6 +36,30 @@ class AgreementChangeRequest(BaseModel):
             raise ValueError("Lesson end time must be later than the start time.")
         return self
 
+
+class LearnerScheduleProposal(BaseModel):
+    start_at: datetime
+    duration_minutes: int = Field(ge=30, le=240)
+    lesson_days: list[str] = Field(min_length=1, max_length=7)
+    lesson_start_time: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    notes: str = Field(min_length=5, max_length=3000)
+
+    @field_validator("lesson_days")
+    @classmethod
+    def validate_days(cls, value: list[str]) -> list[str]:
+        allowed = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"}
+        normalized = [day.strip().upper() for day in value]
+        if len(set(normalized)) != len(normalized) or any(day not in allowed for day in normalized):
+            raise ValueError("Select one or more valid weekdays.")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_datetime(self):
+        if self.start_at.tzinfo is None or self.start_at.utcoffset() is None:
+            raise ValueError("The first lesson date and time must include a timezone.")
+        return self
+
+
 class MeetAndGreetUpdate(BaseModel):
     meet_greet_at: datetime
     meeting_link: str | None = Field(default=None, max_length=1000)

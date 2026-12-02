@@ -1,7 +1,7 @@
 import uuid
 from fastapi import APIRouter
 from app.core.dependencies import CurrentUser, DBSession, RequireTutor, RequireRequester
-from app.domain.agreements.schemas.agreement import AgreementChangeRequest, AgreementLearnerDecision, AgreementResponse, MeetAndGreetUpdate
+from app.domain.agreements.schemas.agreement import AgreementChangeRequest, AgreementLearnerDecision, AgreementResponse, LearnerScheduleProposal, MeetAndGreetUpdate
 from app.domain.agreements.services.agreement_service import AgreementService
 from app.domain.session_bookings.schemas.booking import TutorScheduleAccept
 
@@ -22,6 +22,15 @@ async def tutor_request_agreement_changes(agreement_id:uuid.UUID,payload:Agreeme
 @router.post("/{agreement_id}/learner-decision",response_model=AgreementResponse)
 async def learner_decide_agreement(agreement_id:uuid.UUID,payload:AgreementLearnerDecision,current_user:RequireRequester,db:DBSession):
     return await AgreementService(db).learner_decide(current_user,agreement_id,payload)
+
+
+@router.post("/{agreement_id}/learner-counterproposal",response_model=AgreementResponse)
+async def learner_counterproposal(agreement_id:uuid.UUID,payload:LearnerScheduleProposal,current_user:RequireRequester,db:DBSession):
+    return await AgreementService(db).learner_counterproposal(current_user,agreement_id,payload)
+
+@router.post("/{agreement_id}/tutor-decision",response_model=AgreementResponse)
+async def tutor_decide_agreement(agreement_id:uuid.UUID,payload:AgreementLearnerDecision,current_user:RequireTutor,db:DBSession):
+    return await AgreementService(db).tutor_decide(current_user,agreement_id,payload.decision,payload.notes)
 
 @router.post("/{agreement_id}/meet-and-greet", response_model=AgreementResponse)
 async def schedule_meet_and_greet(agreement_id: uuid.UUID, payload: MeetAndGreetUpdate, current_user: RequireTutor, db: DBSession):
