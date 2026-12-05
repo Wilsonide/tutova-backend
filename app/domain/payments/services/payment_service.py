@@ -46,6 +46,16 @@ class PaymentService:
         self.db = db
         self.provider = provider
 
+    async def _payouts_enabled(self) -> bool:
+        from app.domain.payments.models.payout import BusinessPayoutConfiguration
+
+        configuration = await self.db.get(BusinessPayoutConfiguration, 1)
+        return bool(
+            settings.PAYOUTS_ENABLED
+            and configuration is not None
+            and configuration.payouts_enabled
+        )
+
     def _get_provider(self) -> PaystackProvider:
         if self.provider is None:
             self.provider = self._provider_from_settings()
@@ -892,6 +902,12 @@ class PaymentService:
     ):
         from app.domain.payments.models.payout import PayoutRecipient
 
+        if not await self._payouts_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail="Tutor payouts are not enabled yet. Tutova is still configuring its business bank and transfer setup.",
+            )
+
         tutor = await self.db.scalar(
             select(TutorProfile).where(TutorProfile.user_id == user.id)
         )
@@ -905,7 +921,9 @@ class PaymentService:
                 bank_name=bank_name,
                 currency="NGN",
             )
-        except (PaystackError, ValueError) as exc:
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except PaystackError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         recipient = await self.db.scalar(
             select(PayoutRecipient)
@@ -966,6 +984,12 @@ class PaymentService:
             RefundStatus,
             TutorPayout,
         )
+
+        if not await self._payouts_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail="Tutor payouts are not enabled yet. Your eligible earnings remain recorded while Tutova completes its payout setup.",
+            )
 
         tutor = await self.db.scalar(
             select(TutorProfile).where(TutorProfile.user_id == user.id)
@@ -1163,6 +1187,9 @@ class PaymentService:
     async def process_payout(self, payout_id: uuid.UUID):
         from app.domain.payments.models.payout import PayoutStatus, TutorPayout
 
+        if not await self._payouts_enabled():
+            raise HTTPException(status_code=503, detail="Tutor disbursements are not enabled.")
+
         payout = await self.db.scalar(
             select(TutorPayout).where(TutorPayout.id == payout_id).with_for_update()
         )
@@ -1175,6 +1202,29 @@ class PaymentService:
         from app.domain.payments.models.payout import PayoutRecipient
 
         recipient = await self.db.get(PayoutRecipient, payout.recipient_id)
+        if recipient is None or not recipient.is_active:
+            raise HTTPException(
+                status_code=409,
+                detail="The payout recipient is missing or inactive. Ask the tutor to verify their bank destination again.",
+            )
+        if payout.currency.upper() != "NGN":
+            raise HTTPException(
+                status_code=409,
+                detail="Tutova tutor transfers currently support NGN payouts only.",
+            )
+        try:
+            balances = await self._get_provider().get_balances()
+        except PaystackError as exc:
+            raise HTTPException(status_code=502, detail="Could not verify Tutova's Paystack balance.") from exc
+        ngn_balance = next(
+            (int(item["balance_minor"]) for item in balances if item["currency"] == "NGN"),
+            0,
+        )
+        if ngn_balance < payout.amount_minor:
+            raise HTTPException(
+                status_code=409,
+                detail="Tutova's available Paystack NGN balance is below the payout amount. Paystack transfer fees may also apply.",
+            )
         try:
             result = await self._get_provider().initiate_payout(
                 reference=payout.provider_reference,
@@ -1194,6 +1244,23 @@ class PaymentService:
                 status_code=502,
                 detail="Payout submission is unconfirmed. Verify the payout reference before retrying.",
             ) from exc
+        if (
+            result.provider_reference != payout.provider_reference
+            or result.amount_minor != payout.amount_minor
+            or result.currency.upper() != payout.currency.upper()
+        ):
+            # Paystack may already have accepted the transfer. Do not mark it
+            # failed or permit a fresh reference until the original is verified.
+            payout.status = PayoutStatus.PROCESSING
+            payout.failure_reason = (
+                "Provider response did not match the payout record; verify the original reference."
+            )
+            await self.db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail="Paystack's transfer response did not match this payout. Verify the original reference before taking further action.",
+            )
+
         payout.transfer_code = result.transfer_code or payout.transfer_code
         normalized = result.status.upper()
         if normalized in {"SUCCESS", "SUCCESSFUL"}:
@@ -1210,6 +1277,9 @@ class PaymentService:
 
     async def retry_payout(self, payout_id: uuid.UUID):
         from app.domain.payments.models.payout import PayoutStatus, TutorPayout
+
+        if not await self._payouts_enabled():
+            raise HTTPException(status_code=503, detail="Tutor disbursements are not enabled.")
 
         payout = await self.db.scalar(
             select(TutorPayout).where(TutorPayout.id == payout_id).with_for_update()
@@ -1254,6 +1324,7 @@ class PaymentService:
         if (
             result.provider_reference != payout.provider_reference
             or result.amount_minor != payout.amount_minor
+            or result.currency.upper() != payout.currency.upper()
         ):
             raise HTTPException(
                 status_code=409,

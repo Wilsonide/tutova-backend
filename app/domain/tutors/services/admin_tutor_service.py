@@ -217,6 +217,7 @@ class AdminTutorService:
         self,
         user_id: uuid.UUID,
         new_status: UserStatus,
+        reason: str | None = None,
     ) -> AdminTutorResponse:
         user = await self.repository.get_user_for_update(user_id)
 
@@ -226,10 +227,12 @@ class AdminTutorService:
                 detail="Tutor account not found.",
             )
 
-        if user.status == new_status:
-            return await self.get_tutor(user_id)
-
         user.status = new_status
+        user.status_reason = (
+            reason.strip()
+            if new_status in {UserStatus.SUSPENDED, UserStatus.INACTIVE} and reason
+            else None
+        )
         await self.db.flush()
 
         return await self.get_tutor(user_id)

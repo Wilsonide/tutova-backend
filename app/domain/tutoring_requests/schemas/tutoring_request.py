@@ -69,6 +69,9 @@ class TutoringRequestResponse(BaseModel):
     # The selected tutor and accepted tutor are intentionally separate.
     selected_tutor_id: uuid.UUID | None
     assigned_tutor_id: uuid.UUID | None
+    engaged_tutor_id: uuid.UUID | None = None
+    engaged_at: datetime | None = None
+    is_general_request: bool = True
     selected_tutor_response: str | None = None
 
     accepted_at: datetime | None
@@ -113,7 +116,11 @@ class TutorMatchingRequestResponse(BaseModel):
     status: TutoringRequestStatus
     selected_tutor_id: uuid.UUID | None = None
     assigned_tutor_id: uuid.UUID | None = None
+    is_general_request: bool = True
     my_response: str | None = None
+    engaged_tutor_id: uuid.UUID | None = None
+    engaged_at: datetime | None = None
+    is_engaged_by_me: bool = False
 
 
 class TutorRequestDecisionResult(BaseModel):
@@ -145,6 +152,9 @@ class AdminTutoringRequestResponse(BaseModel):
     status: TutoringRequestStatus
     selected_tutor_id: uuid.UUID | None
     assigned_tutor_id: uuid.UUID | None
+    engaged_tutor_id: uuid.UUID | None = None
+    engaged_at: datetime | None = None
+    is_general_request: bool = True
     tutor_profile_id: uuid.UUID | None = None
     tutor_name: str | None = None
     tutor_profile_picture_url: str | None = None

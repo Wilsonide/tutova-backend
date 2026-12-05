@@ -171,6 +171,64 @@ class PaystackProvider:
             raise ValueError("Webhook event and transaction reference are required")
         return ProviderWebhookEvent(provider_reference=reference, event_type=event_type)
 
+    async def get_balances(self) -> list[dict[str, int | str]]:
+        """Return Paystack integration balances in provider minor units."""
+        headers = {
+            "Authorization": f"Bearer {self._secret_key}",
+            "Accept": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                headers=headers,
+                timeout=self._timeout_seconds,
+                transport=self._transport,
+            ) as client:
+                response = await client.get("/balance")
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise PaystackError("Unable to retrieve Paystack balances.") from exc
+        if response.is_error or not isinstance(payload, dict) or payload.get("status") is not True:
+            raise PaystackError("Paystack could not provide integration balances.")
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise PaystackError("Paystack returned an invalid balance response.")
+        balances = []
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("currency"), str) and isinstance(item.get("balance"), int):
+                balances.append({"currency": item["currency"].upper(), "balance_minor": item["balance"]})
+        return balances
+
+    async def resolve_bank_account(self, *, account_number: str, bank_code: str) -> dict[str, str]:
+        if not account_number.isdigit() or not 8 <= len(account_number) <= 12:
+            raise ValueError("A valid bank account number is required.")
+        if not bank_code.strip():
+            raise ValueError("A valid bank code is required.")
+        headers = {
+            "Authorization": f"Bearer {self._secret_key}",
+            "Accept": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                headers=headers,
+                timeout=self._timeout_seconds,
+                transport=self._transport,
+            ) as client:
+                response = await client.get(
+                    "/bank/resolve",
+                    params={"account_number": account_number, "bank_code": bank_code},
+                )
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise PaystackError("Unable to verify the bank account.") from exc
+        if response.is_error or not isinstance(payload, dict) or payload.get("status") is not True:
+            raise PaystackError("Paystack could not verify this bank account. Check the account number and bank.")
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("account_name"), str) or not data["account_name"].strip():
+            raise PaystackError("Paystack did not return a verified account name.")
+        return {"account_name": data["account_name"].strip()}
+
     async def list_banks(self, *, country: str = "nigeria") -> list[dict[str, str]]:
         headers = {
             "Authorization": f"Bearer {self._secret_key}",
@@ -229,6 +287,14 @@ class PaystackProvider:
         )
         if selected_bank is None:
             raise ValueError("Select a valid bank from the bank directory.")
+        resolved = await self.resolve_bank_account(
+            account_number=account_number, bank_code=selected_bank["code"]
+        )
+        verified_name = resolved["account_name"]
+        if name.strip().casefold() != verified_name.casefold():
+            raise ValueError(
+                f"The bank account name does not match. Paystack verified: {verified_name}"
+            )
         data = await self._request(
             "POST",
             "/transferrecipient",
@@ -323,6 +389,8 @@ class PaystackProvider:
         currency_value = data.get("currency", currency)
         if not isinstance(amount, int) or not isinstance(currency_value, str):
             raise PaystackError("Paystack transfer response was incomplete")
+        if amount != amount_minor or currency_value.upper() != currency.upper():
+            raise PaystackError("Paystack transfer response did not match the requested amount and currency")
         status = str(data.get("status", "PENDING")).upper()
         return ProviderPayout(
             self.name,

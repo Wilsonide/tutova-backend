@@ -1,5 +1,5 @@
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 
 from fastapi import (
     APIRouter,
@@ -11,6 +11,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field
+from app.core.config import settings
 from sqlalchemy import or_, select
 
 from app.core.dependencies import (
@@ -24,6 +25,7 @@ from app.domain.payments.models.payout import (
     PaymentRefund,
     PayoutRecipient,
     TutorPayout,
+    BusinessPayoutConfiguration,
 )
 from app.domain.payments.schemas.payment import (
     PaymentCheckoutResponse,
@@ -150,6 +152,159 @@ async def verify_payment_reference(
     if payment is None:
         raise HTTPException(status_code=404, detail="Payment not found.")
     return await service.verify_reference(reference, background_tasks)
+
+
+@router.get("/payout-readiness")
+async def get_payout_readiness(_: CurrentUser, db: DBSession):
+    configuration = await db.get(BusinessPayoutConfiguration, 1)
+    enabled = bool(
+        settings.PAYOUTS_ENABLED
+        and configuration is not None
+        and configuration.payouts_enabled
+    )
+    return {
+        "payouts_enabled": enabled,
+        "payment_provider": settings.PAYMENT_PROVIDER.upper(),
+        "message": (
+            "Tutor payouts are enabled."
+            if enabled
+            else "Tutor disbursements are not enabled. Tutova's business payout setup must be completed and explicitly activated by an administrator."
+        ),
+    }
+
+
+@router.get("/admin/payout-configuration")
+async def get_admin_payout_configuration(_: RequireBookingAdmin, db: DBSession):
+    configuration = await db.get(BusinessPayoutConfiguration, 1)
+    if configuration is None:
+        configuration = BusinessPayoutConfiguration(id=1, business_legal_name="Tutova Learning Ltd")
+        db.add(configuration)
+        await db.commit()
+        await db.refresh(configuration)
+
+    provider_configured = (
+        settings.PAYMENT_PROVIDER.upper() == "PAYSTACK"
+        and bool(settings.PAYSTACK_SECRET_KEY.strip())
+    )
+    banks_ok = False
+    balance_ok = False
+    ngn_balance_minor = None
+    provider_mode = (
+        "LIVE" if settings.PAYSTACK_SECRET_KEY.startswith("sk_live_")
+        else "TEST" if settings.PAYSTACK_SECRET_KEY.startswith("sk_test_")
+        else "UNKNOWN"
+    )
+    provider_error = None
+    if provider_configured:
+        from app.domain.payments.paystack import PaystackProvider, PaystackError
+        provider = PaystackProvider(
+            settings.PAYSTACK_SECRET_KEY,
+            base_url=settings.PAYSTACK_BASE_URL,
+            timeout_seconds=settings.PAYSTACK_TIMEOUT_SECONDS,
+        )
+        try:
+            banks = await provider.list_banks()
+            banks_ok = bool(banks)
+            balances = await provider.get_balances()
+            balance_ok = any(item["currency"] == "NGN" for item in balances)
+            ngn_balance_minor = next(
+                (int(item["balance_minor"]) for item in balances if item["currency"] == "NGN"),
+                0,
+            )
+        except PaystackError:
+            provider_error = "Paystack API verification failed. Check the secret key, account access and network configuration."
+
+    checks = {
+        "provider_configured": provider_configured,
+        "provider_api_reachable": balance_ok and banks_ok,
+        "bank_directory_available": banks_ok,
+        "ngn_balance_available": balance_ok,
+        "registered_business_confirmed": configuration.registered_business_confirmed,
+        "transfers_enabled_confirmed": configuration.transfers_enabled_confirmed,
+        "settlement_account_confirmed": configuration.settlement_account_confirmed,
+        "webhook_configured_confirmed": configuration.webhook_configured_confirmed,
+        "deployment_payouts_gate": settings.PAYOUTS_ENABLED,
+    }
+    can_enable = all(checks.values())
+    return {
+        "business_legal_name": configuration.business_legal_name,
+        "payouts_enabled": bool(configuration.payouts_enabled and settings.PAYOUTS_ENABLED),
+        "can_enable": can_enable,
+        "provider": settings.PAYMENT_PROVIDER.upper(),
+        "provider_mode": provider_mode,
+        "ngn_balance_minor": ngn_balance_minor,
+        "checks": checks,
+        "provider_error": provider_error,
+        "enabled_at": configuration.enabled_at,
+        "message": "All checks passed. Payouts can be explicitly enabled." if can_enable else "Complete every required business and Paystack check before enabling disbursements.",
+    }
+
+
+class BusinessPayoutConfigurationUpdate(BaseModel):
+    business_legal_name: str = Field(min_length=3, max_length=180)
+    registered_business_confirmed: bool
+    transfers_enabled_confirmed: bool
+    settlement_account_confirmed: bool
+    webhook_configured_confirmed: bool
+    payouts_enabled: bool
+
+
+@router.put("/admin/payout-configuration")
+async def update_admin_payout_configuration(
+    payload: BusinessPayoutConfigurationUpdate,
+    current_user: RequireBookingAdmin,
+    db: DBSession,
+):
+    configuration = await db.get(BusinessPayoutConfiguration, 1, with_for_update=True)
+    if configuration is None:
+        configuration = BusinessPayoutConfiguration(id=1)
+        db.add(configuration)
+    configuration.business_legal_name = payload.business_legal_name.strip()
+    configuration.registered_business_confirmed = payload.registered_business_confirmed
+    configuration.transfers_enabled_confirmed = payload.transfers_enabled_confirmed
+    configuration.settlement_account_confirmed = payload.settlement_account_confirmed
+    configuration.webhook_configured_confirmed = payload.webhook_configured_confirmed
+
+    if payload.payouts_enabled:
+        if not settings.PAYOUTS_ENABLED:
+            raise HTTPException(
+                status_code=409,
+                detail="Set PAYOUTS_ENABLED=true in the backend deployment environment before activating business payouts.",
+            )
+        # Re-check the external provider immediately before enabling.
+        if settings.PAYMENT_PROVIDER.upper() != "PAYSTACK" or not settings.PAYSTACK_SECRET_KEY.strip():
+            raise HTTPException(status_code=409, detail="Configure Paystack using a server-side secret key first.")
+        from app.domain.payments.paystack import PaystackProvider, PaystackError
+        provider = PaystackProvider(
+            settings.PAYSTACK_SECRET_KEY,
+            base_url=settings.PAYSTACK_BASE_URL,
+            timeout_seconds=settings.PAYSTACK_TIMEOUT_SECONDS,
+        )
+        try:
+            banks = await provider.list_banks()
+            balances = await provider.get_balances()
+        except PaystackError as exc:
+            raise HTTPException(status_code=502, detail="Paystack readiness checks failed. Payouts remain disabled.") from exc
+        if not banks or not any(item["currency"] == "NGN" for item in balances):
+            raise HTTPException(status_code=409, detail="Paystack bank directory or NGN balance endpoint is unavailable.")
+        if not all((
+            configuration.registered_business_confirmed,
+            configuration.transfers_enabled_confirmed,
+            configuration.settlement_account_confirmed,
+            configuration.webhook_configured_confirmed,
+        )):
+            raise HTTPException(status_code=409, detail="Confirm registered business status, transfers permission, settlement account and transfer webhook before enabling payouts.")
+        configuration.payouts_enabled = True
+        configuration.enabled_by_user_id = current_user.id
+        configuration.enabled_at = datetime.now(timezone.utc)
+    else:
+        configuration.payouts_enabled = False
+        configuration.enabled_by_user_id = None
+        configuration.enabled_at = None
+
+    await db.commit()
+    await db.refresh(configuration)
+    return {"success": True, "payouts_enabled": configuration.payouts_enabled}
 
 
 @router.get("/banks")

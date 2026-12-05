@@ -62,6 +62,9 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
 
+    # Last administrator explanation for a suspended or deactivated account.
+    status_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+
     is_email_verified: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )

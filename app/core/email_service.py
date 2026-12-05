@@ -75,7 +75,11 @@ def _send_email(recipient: str, subject: str, body: str, html_body: str | None =
     if not recipient:
         return
 
-    body = body.rstrip() + TEXT_EMAIL_FOOTER
+    # Normalize legacy escaped line breaks and real newlines so both text and
+    # HTML messages render consistently across providers.
+    body = body.replace("\\n", "\n")
+    footer = TEXT_EMAIL_FOOTER.replace("\\n", "\n")
+    body = body.rstrip() + footer
     if html_body:
         lower_html = html_body.lower()
         if "</body>" in lower_html:
@@ -93,8 +97,8 @@ def _send_email(recipient: str, subject: str, body: str, html_body: str | None =
             if open_end >= 0 and close_start > open_end:
                 html_body = html_body[open_end + 1:close_start]
     else:
-        message_body = body[:-len(TEXT_EMAIL_FOOTER)] if body.endswith(TEXT_EMAIL_FOOTER) else body
-        escaped = html.escape(message_body).replace("\\n", "<br>")
+        message_body = body[:-len(footer)] if body.endswith(footer) else body
+        escaped = html.escape(message_body).replace("\n", "<br>")
         html_body = (
             f'<p style="margin:0;white-space:normal">{escaped}</p>'
             + HTML_EMAIL_FOOTER
@@ -407,5 +411,100 @@ def send_agreement_update_email(
             f"Hello {recipient_name or 'there'},\n\n{heading}\n\n{details_text}\n\n"
             f"{action}{notes_text}\n\nAgreement reference: {agreement_id}\n"
             f"Review your agreement: {_frontend_url('/agreements')}\n\nThe Tutova Team"
+        ),
+    )
+
+
+
+def send_tutor_account_status_update(
+    recipient: str,
+    tutor_name: str,
+    account_status: str,
+    reason: str,
+) -> None:
+    """Explain an administrator-initiated tutor account restriction by email."""
+    status_label = "suspended" if account_status.upper() == "SUSPENDED" else "deactivated"
+    subject = (
+        "Important: your Tutova tutor account has been suspended"
+        if account_status.upper() == "SUSPENDED"
+        else "Important: your Tutova tutor account has been deactivated"
+    )
+    _send_email(
+        recipient,
+        subject,
+        (
+            f"Hello {tutor_name or 'Tutor'},\n\n"
+            f"An administrator has {status_label} your Tutova tutor account. "
+            "While this status remains in place, you will not be able to access "
+            "tutor-only opportunities or receive new tutoring requests.\n\n"
+            f"Reason provided by Tutova: {reason.strip()}\n\n"
+            "If you believe this action was made in error or need clarification, "
+            "please contact hello@tutova.ng and include your registered email address.\n\n"
+            "Tutova takes account safety, learner protection and platform standards seriously.\n\n"
+            "The Tutova Team"
+        ),
+    )
+
+
+def send_new_matching_request_to_tutor(
+    recipient: str,
+    tutor_name: str,
+    request_id: str,
+    subject_name: str,
+    tutoring_mode: str,
+    location_name: str | None,
+    preferred_schedule: str | None,
+) -> None:
+    """Notify a matched tutor about a new general tutoring opportunity."""
+    mode_label = tutoring_mode.replace("_", " ").title()
+    details = [
+        f"Subject: {subject_name}",
+        f"Teaching mode: {mode_label}",
+        f"Location: {location_name or 'Online / not applicable'}",
+        f"Preferred schedule: {preferred_schedule or 'To be discussed'}",
+    ]
+    _send_email(
+        recipient,
+        "A new tutoring request matches your Tutova profile",
+        (
+            f"Hello {tutor_name or 'Tutor'},\n\n"
+            "A parent or adult learner has submitted a tutoring request that "
+            "matches your registered subject, teaching mode and service area.\n\n"
+            + "\n".join(details)
+            + f"\n\nRequest reference: {request_id}\n"
+            f"Review the request in your tutor dashboard: {_frontend_url('/requests')}\n\n"
+            "Please review the request and respond only if you are available "
+            "to discuss the proposed arrangement.\n\n"
+            "The Tutova Team"
+        ),
+    )
+
+
+def send_reopened_matching_request_to_tutor(
+    recipient: str,
+    tutor_name: str,
+    request_id: str,
+    subject_name: str,
+    tutoring_mode: str,
+    location_name: str | None,
+    preferred_schedule: str | None,
+) -> None:
+    """Tell eligible tutors that a previously engaged general request is open again."""
+    mode_label = tutoring_mode.replace("_", " ").title()
+    _send_email(
+        recipient,
+        "Tutova update: a tutoring opportunity is open again",
+        (
+            f"Hello {tutor_name or 'Tutor'},\n\n"
+            "A tutoring request that previously entered schedule discussions "
+            "has become available again because the parties did not reach an agreement. "
+            "The opportunity is open to eligible matched tutors.\n\n"
+            f"Subject: {subject_name}\n"
+            f"Teaching mode: {mode_label}\n"
+            f"Location: {location_name or 'Online / not applicable'}\n"
+            f"Preferred schedule: {preferred_schedule or 'To be discussed'}\n"
+            f"Request reference: {request_id}\n\n"
+            f"Review the opportunity in your tutor dashboard: {_frontend_url('/requests')}\n\n"
+            "The Tutova Team"
         ),
     )

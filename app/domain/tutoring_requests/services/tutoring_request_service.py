@@ -7,7 +7,11 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.email_service import send_tutor_request_response_to_learner
+from app.core.email_service import (
+    send_tutor_request_response_to_learner,
+    send_new_matching_request_to_tutor,
+    send_reopened_matching_request_to_tutor,
+)
 from app.domain.authentication.models.user import User, UserRole, UserStatus
 from app.domain.learners.models.learner_profile import LearnerProfile
 from app.domain.locations.models.location import Location
@@ -77,6 +81,7 @@ class TutoringRequestService:
         result = await self.db.execute(
             select(TutorProfile)
             .options(
+                selectinload(TutorProfile.user),
                 selectinload(TutorProfile.subjects),
                 selectinload(TutorProfile.locations),
             )
@@ -319,6 +324,7 @@ class TutoringRequestService:
         self,
         user: User,
         data: TutoringRequestCreate,
+        background_tasks: BackgroundTasks | None = None,
     ) -> TutoringRequest:
         self._ensure_active_account(user)
 
@@ -334,12 +340,14 @@ class TutoringRequestService:
             )
         )
 
-        if subject_result.scalar_one_or_none() is None:
+        requested_subject = subject_result.scalar_one_or_none()
+        if requested_subject is None:
             raise HTTPException(
                 status_code=422,
                 detail="The selected subject is unavailable.",
             )
 
+        requested_location = None
         if data.tutoring_mode in {TutoringMode.IN_PERSON, TutoringMode.HYBRID}:
             location_result = await self.db.execute(
                 select(Location).where(
@@ -348,7 +356,8 @@ class TutoringRequestService:
                 )
             )
 
-            if location_result.scalar_one_or_none() is None:
+            requested_location = location_result.scalar_one_or_none()
+            if requested_location is None:
                 raise HTTPException(
                     status_code=422,
                     detail="The selected location is unavailable.",
@@ -373,13 +382,16 @@ class TutoringRequestService:
             description=data.description,
             preferred_schedule=data.preferred_schedule,
             selected_tutor_id=(selected_tutor.id if selected_tutor else None),
+            is_general_request=selected_tutor is None,
+            subject=requested_subject,
+            location=requested_location,
             status=TutoringRequestStatus.OPEN,
         )
 
         try:
             await self.requests.create(request)
 
-            await self._notify_matching_tutors(
+            matched_tutors = await self._notify_matching_tutors(
                 request,
                 selected_tutor_profile_id=(
                     selected_tutor.id if selected_tutor else None
@@ -409,6 +421,19 @@ class TutoringRequestService:
             await self.requests.commit()
             await self.db.refresh(request)
 
+            if background_tasks is not None:
+                for tutor in matched_tutors:
+                    background_tasks.add_task(
+                        send_new_matching_request_to_tutor,
+                        tutor.user.email,
+                        f"{tutor.user.first_name} {tutor.user.last_name}".strip(),
+                        str(request.id),
+                        requested_subject.name,
+                        request.tutoring_mode.value,
+                        requested_location.name if requested_location else None,
+                        request.preferred_schedule,
+                    )
+
             return request
 
         except Exception:
@@ -426,6 +451,7 @@ class TutoringRequestService:
                         selectinload(TutoringRequest.location),
                         selectinload(TutoringRequest.selected_tutor).selectinload(TutorProfile.user),
                         selectinload(TutoringRequest.assigned_tutor).selectinload(TutorProfile.user),
+                        selectinload(TutoringRequest.engaged_tutor).selectinload(TutorProfile.user),
                     )
                     .order_by(TutoringRequest.created_at.desc())
                 )
@@ -447,11 +473,11 @@ class TutoringRequestService:
 
         for request in requests:
             requester = request.requester
-            tutor = request.assigned_tutor or request.selected_tutor
+            tutor = request.assigned_tutor or request.selected_tutor or request.engaged_tutor
             tutor_user = tutor.user if tutor else None
             tutor_response = (
-                response_by_pair.get((request.id, request.selected_tutor_id))
-                if request.selected_tutor_id else None
+                response_by_pair.get((request.id, request.selected_tutor_id or request.engaged_tutor_id))
+                if (request.selected_tutor_id or request.engaged_tutor_id) else None
             )
             picture_url = (
                 get_tutor_profile_picture_url(tutor.profile_picture_key)
@@ -475,6 +501,9 @@ class TutoringRequestService:
                 status=request.status,
                 selected_tutor_id=request.selected_tutor_id,
                 assigned_tutor_id=request.assigned_tutor_id,
+                engaged_tutor_id=request.engaged_tutor_id,
+                engaged_at=request.engaged_at,
+                is_general_request=request.is_general_request,
                 tutor_profile_id=tutor.id if tutor else None,
                 tutor_name=(f"{tutor_user.first_name} {tutor_user.last_name}".strip() if tutor_user else None),
                 tutor_profile_picture_url=picture_url,
@@ -693,6 +722,7 @@ class TutoringRequestService:
                     status=request.status,
                     selected_tutor_id=request.selected_tutor_id,
                     assigned_tutor_id=request.assigned_tutor_id,
+                    is_general_request=request.is_general_request,
                     requester_first_name=requester.first_name,
                     requester_last_name=requester.last_name,
                     requester_account_type=(
@@ -711,6 +741,9 @@ class TutoringRequestService:
                     preferred_schedule=request.preferred_schedule,
                     created_at=request.created_at,
                     my_response=(my_response.decision.value if my_response else None),
+                    engaged_tutor_id=request.engaged_tutor_id,
+                    engaged_at=request.engaged_at,
+                    is_engaged_by_me=request.engaged_tutor_id == tutor.id,
                 )
             )
 
@@ -737,6 +770,15 @@ class TutoringRequestService:
             raise HTTPException(
                 status_code=409,
                 detail="This request is no longer open.",
+            )
+
+        if (
+            request.engaged_tutor_id is not None
+            and request.engaged_tutor_id != tutor.id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Another tutor is currently discussing terms for this request. You can follow its progress, but cannot respond unless it is reopened.",
             )
 
         if request.requester_user_id == user.id:
@@ -820,6 +862,9 @@ class TutoringRequestService:
 
             if response_decision == TutorResponseDecision.ACCEPTED:
                 notifications = NotificationService(self.db)
+                if request.is_general_request and request.engaged_tutor_id is None:
+                    request.engaged_tutor_id = tutor.id
+                    request.engaged_at = datetime.now(timezone.utc)
                 if request.selected_tutor_id is not None:
                     # Direct tutor requests have one intended tutor; their acceptance
                     # moves the request to the booking stage.
@@ -828,9 +873,10 @@ class TutoringRequestService:
                     request.accepted_at = datetime.now(timezone.utc)
                     message = "Your selected tutor accepted the request. You can now arrange the lesson."
                 else:
-                    # Generic requests collect tutor interest first. The learner
-                    # explicitly chooses one responder before a booking is enabled.
-                    message = "A tutor is interested in your request. Review the interested tutors and choose one to continue."
+                    message = (
+                        "A tutor has engaged your request. Other tutors can still see its progress, "
+                        "but only this tutor can continue while you discuss the terms."
+                    )
 
                 await notifications.create(
                     user_id=request.requester_user_id,
@@ -873,8 +919,8 @@ class TutoringRequestService:
                         decision,
                         str(request.id),
                         (
-                            "The tutor is interested. Review their response and select "
-                            "a tutor to continue."
+                            "The tutor has engaged your request. You can now discuss the "
+                            "tutoring terms with them; other tutors are temporarily restricted."
                             if decision == "ACCEPT"
                             and request.selected_tutor_id is None
                             else (
@@ -891,7 +937,7 @@ class TutoringRequestService:
                 message = (
                     "You have accepted this direct tutoring request."
                     if request.selected_tutor_id is not None
-                    else "You have expressed interest. The learner will review your response."
+                    else "You have engaged this request. You are the only tutor who can continue while terms are being discussed."
                 )
             elif request.selected_tutor_id is not None:
                 message = (
@@ -915,6 +961,66 @@ class TutoringRequestService:
             await self.requests.rollback()
             raise
 
+    async def withdraw_engagement(
+        self,
+        user: User,
+        request_id: uuid.UUID,
+        background_tasks: BackgroundTasks | None = None,
+    ) -> TutorRequestDecisionResult:
+        """Allow the engaged tutor to release an unselected broadcast request."""
+        tutor = await self._get_verified_tutor(user)
+        request = await self.requests.get_by_id_for_update(request_id)
+        if request is None:
+            raise HTTPException(status_code=404, detail="Tutoring request not found.")
+        if (
+            not request.is_general_request
+            or request.status != TutoringRequestStatus.OPEN
+            or request.engaged_tutor_id != tutor.id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="You can withdraw only from a general request that you currently have engaged and that has not moved into booking.",
+            )
+
+        response = await self.requests.get_tutor_response(
+            request_id=request.id,
+            tutor_profile_id=tutor.id,
+        )
+        if response is not None:
+            await self.db.delete(response)
+
+        request.engaged_tutor_id = None
+        request.engaged_at = None
+        await self.db.flush()
+
+        subject = await self.db.get(Subject, request.subject_id)
+        location = (
+            await self.db.get(Location, request.location_id)
+            if request.location_id is not None
+            else None
+        )
+        matched_tutors = await self._notify_matching_tutors(request, reopened=True)
+        if background_tasks is not None:
+            for matched_tutor in matched_tutors:
+                background_tasks.add_task(
+                    send_reopened_matching_request_to_tutor,
+                    matched_tutor.user.email,
+                    f"{matched_tutor.user.first_name} {matched_tutor.user.last_name}".strip(),
+                    str(request.id),
+                    subject.name if subject else "Requested subject",
+                    request.tutoring_mode.value,
+                    location.name if location else None,
+                    request.preferred_schedule,
+                )
+
+        await self.requests.commit()
+        return TutorRequestDecisionResult(
+            request_id=request.id,
+            decision=TutorResponseDecision.DECLINED,
+            request_status=request.status,
+            message="You have withdrawn from this request. It is open again and matched tutors have been notified.",
+        )
+
     async def select_tutor(
         self,
         user: User,
@@ -929,14 +1035,23 @@ class TutoringRequestService:
             raise HTTPException(
                 status_code=403, detail="You cannot select a tutor for this request."
             )
-        if (
-            request.status != TutoringRequestStatus.OPEN
-            or request.selected_tutor_id is not None
-        ):
+        if request.status != TutoringRequestStatus.OPEN:
             raise HTTPException(
                 status_code=409,
                 detail="This request is no longer accepting tutor selections.",
             )
+        if not request.is_general_request and request.selected_tutor_id != tutor_profile_id:
+            raise HTTPException(
+                status_code=409,
+                detail="This direct request is reserved for the tutor selected by the learner.",
+            )
+
+        if request.is_general_request and request.engaged_tutor_id != tutor_profile_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Only the tutor currently engaged with this request can be selected. The request will reopen if the parties do not agree.",
+            )
+
         response = await self.db.scalar(
             select(TutorRequestResponseModel).where(
                 TutorRequestResponseModel.tutoring_request_id == request.id,
@@ -956,6 +1071,8 @@ class TutoringRequestService:
             )
         request.selected_tutor_id = tutor.id
         request.assigned_tutor_id = tutor.id
+        if request.is_general_request:
+            request.engaged_tutor_id = tutor.id
         request.status = TutoringRequestStatus.ACCEPTED
         request.accepted_at = datetime.now(timezone.utc)
         notifications = NotificationService(self.db)
@@ -1000,7 +1117,8 @@ class TutoringRequestService:
         self,
         request: TutoringRequest,
         selected_tutor_profile_id: uuid.UUID | None = None,
-    ) -> None:
+        reopened: bool = False,
+    ) -> list[TutorProfile]:
         mode = request.tutoring_mode.value
         query = (
             select(TutorProfile)
@@ -1010,6 +1128,7 @@ class TutoringRequestService:
                 TutorVerification.tutor_user_id == User.id,
             )
             .options(
+                selectinload(TutorProfile.user),
                 selectinload(TutorProfile.subjects),
                 selectinload(TutorProfile.locations),
             )
@@ -1034,7 +1153,7 @@ class TutoringRequestService:
                     else set()
                 )
                 if not ancestor_ids:
-                    return
+                    return []
                 query = query.where(
                     TutorProfile.locations.any(
                         (Location.id.in_(ancestor_ids)) & (Location.is_active.is_(True))
@@ -1050,21 +1169,90 @@ class TutoringRequestService:
                 user_id=tutor.user_id,
                 notification_type=NotificationType.NEW_MATCHING_REQUEST,
                 title=(
-                    "You have been selected for a tutoring request"
-                    if selected_tutor_profile_id is not None
-                    else "New tutoring request"
+                    "Tutoring request reopened"
+                    if reopened
+                    else (
+                        "You have been selected for a tutoring request"
+                        if selected_tutor_profile_id is not None
+                        else "New tutoring request"
+                    )
                 ),
                 message=(
-                    "A learner has selected you for a tutoring request. "
-                    "Review the request and accept or decline it."
-                    if selected_tutor_profile_id is not None
+                    "A tutoring request is available again because the previous "
+                    "tutor and learner did not reach agreement. You can now review "
+                    "and respond."
+                    if reopened
                     else (
-                        "A new tutoring request matches your subjects "
-                        "and teaching preferences."
+                        "A learner has selected you for a tutoring request. "
+                        "Review the request and accept or decline it."
+                        if selected_tutor_profile_id is not None
+                        else (
+                            "A new tutoring request matches your subjects "
+                            "and teaching preferences."
+                        )
                     )
                 ),
                 data={"tutoring_request_id": str(request.id)},
             )
+
+        return tutors
+
+    async def reopen_after_failed_agreement(
+        self,
+        request_id: uuid.UUID,
+        failed_tutor_profile_id: uuid.UUID,
+        background_tasks: BackgroundTasks | None = None,
+    ) -> bool:
+        """Reopen a broadcast request when its selected tutor and learner cannot agree."""
+        request = await self.requests.get_by_id_for_update(request_id)
+        if (
+            request is None
+            or not request.is_general_request
+            or request.status != TutoringRequestStatus.ACCEPTED
+            or request.assigned_tutor_id != failed_tutor_profile_id
+        ):
+            return False
+
+        old_responses = list(
+            (
+                await self.db.scalars(
+                    select(TutorRequestResponseModel).where(
+                        TutorRequestResponseModel.tutoring_request_id == request.id
+                    )
+                )
+            ).all()
+        )
+        for old_response in old_responses:
+            await self.db.delete(old_response)
+
+        request.status = TutoringRequestStatus.OPEN
+        request.selected_tutor_id = None
+        request.assigned_tutor_id = None
+        request.engaged_tutor_id = None
+        request.engaged_at = None
+        request.accepted_at = None
+        await self.db.flush()
+
+        subject = await self.db.get(Subject, request.subject_id)
+        location = (
+            await self.db.get(Location, request.location_id)
+            if request.location_id is not None
+            else None
+        )
+        matched_tutors = await self._notify_matching_tutors(request, reopened=True)
+        if background_tasks is not None:
+            for tutor in matched_tutors:
+                background_tasks.add_task(
+                    send_reopened_matching_request_to_tutor,
+                    tutor.user.email,
+                    f"{tutor.user.first_name} {tutor.user.last_name}".strip(),
+                    str(request.id),
+                    subject.name if subject else "Requested subject",
+                    request.tutoring_mode.value,
+                    location.name if location else None,
+                    request.preferred_schedule,
+                )
+        return True
 
     async def list_matching_tutors(
         self,
@@ -1202,6 +1390,9 @@ class TutoringRequestService:
                     match_level=match_level,
                     match_reasons=match_reasons,
                     unmatched_criteria=unmatched_criteria,
+                    engaged_tutor_id=request.engaged_tutor_id,
+                    engaged_at=request.engaged_at,
+                    is_engaged=request.engaged_tutor_id == tutor.id,
                 )
             )
 

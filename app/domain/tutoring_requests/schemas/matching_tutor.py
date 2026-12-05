@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -11,6 +12,9 @@ class MatchingTutorResponse(BaseModel):
     tutor_user_id: uuid.UUID
     tutor_profile_id: uuid.UUID | None = None
     response_decision: str | None = None
+    engaged_tutor_id: uuid.UUID | None = None
+    engaged_at: datetime | None = None
+    is_engaged: bool = False
 
     first_name: str
     last_name: str

@@ -41,12 +41,14 @@ async def create_tutoring_request(
     payload: TutoringRequestCreate,
     current_user: RequireRequester,
     db: DBSession,
+    background_tasks: BackgroundTasks,
 ):
     service = TutoringRequestService(db)
 
     return await service.create(
         current_user,
         payload,
+        background_tasks,
     )
 
 
@@ -157,6 +159,21 @@ async def respond_to_tutoring_request(
         request_id,
         payload.decision,
         background_tasks,
+    )
+
+
+@router.post(
+    "/{request_id}/withdraw",
+    response_model=TutorRequestDecisionResult,
+)
+async def withdraw_from_tutoring_request(
+    request_id: uuid.UUID,
+    current_user: RequireTutor,
+    db: DBSession,
+    background_tasks: BackgroundTasks,
+):
+    return await TutoringRequestService(db).withdraw_engagement(
+        current_user, request_id, background_tasks
     )
 
 

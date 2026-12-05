@@ -78,3 +78,21 @@ class PaymentRefund(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     payment = relationship("Payment")
     requested_by = relationship("User")
+
+
+
+class BusinessPayoutConfiguration(Base):
+    """Explicit, auditable activation gate for Tutova business disbursements."""
+
+    __tablename__ = "business_payout_configuration"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    business_legal_name: Mapped[str] = mapped_column(String(180), default="Tutova Learning Ltd", nullable=False)
+    registered_business_confirmed: Mapped[bool] = mapped_column(default=False, nullable=False)
+    transfers_enabled_confirmed: Mapped[bool] = mapped_column(default=False, nullable=False)
+    settlement_account_confirmed: Mapped[bool] = mapped_column(default=False, nullable=False)
+    webhook_configured_confirmed: Mapped[bool] = mapped_column(default=False, nullable=False)
+    payouts_enabled: Mapped[bool] = mapped_column(default=False, nullable=False)
+    enabled_by_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    enabled_by = relationship("User")

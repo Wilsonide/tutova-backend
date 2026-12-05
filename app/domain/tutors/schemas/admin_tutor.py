@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 from app.domain.authentication.models.user import (
     AccountType,
@@ -65,3 +65,11 @@ class AdminTutorListResponse(BaseModel):
 
 class AdminTutorStatusUpdate(BaseModel):
     status: UserStatus = Field(...)
+    reason: str | None = Field(default=None, min_length=5, max_length=1000)
+
+    @model_validator(mode="after")
+    def require_reason_for_restrictions(self):
+        if self.status in {UserStatus.SUSPENDED, UserStatus.INACTIVE}:
+            if not self.reason or not self.reason.strip():
+                raise ValueError("A reason is required when suspending or deactivating a tutor.")
+        return self

@@ -54,6 +54,34 @@ created only after Paystack verification confirms the reference, amount, and
 currency. Email notifications are queued after the transaction commits; an SMTP
 failure does not roll back a paid booking.
 
+## Tutor account and request notification workflows
+
+Administrator suspension and deactivation actions require a reason. The reason is
+saved on the tutor account and included in the transactional email sent after the
+status change commits.
+
+General tutoring requests are emailed to active, approved tutors matched by the
+existing subject, tutoring-mode and service-location rules. The first tutor to
+express interest exclusively engages the request while the learner and tutor
+discuss terms. Other matched tutors can still see the request's progress but
+cannot respond. If the engaged tutor withdraws before booking, or either party
+cancels the agreement before signing, the general request reopens and matched
+tutors are notified again.
+
+## Tutor payout readiness
+
+Learner payment collection and tutor disbursement are separate capabilities.
+`PAYOUTS_ENABLED` defaults to `false`. Keep it disabled while Tutova's business
+payout account, bank directory, Paystack transfer permissions and operational
+approval are still being configured. During this period, successful learner
+payments and tutor earnings remain recorded, but tutor bank details cannot be
+submitted and no payout can be requested or processed.
+
+Only set `PAYOUTS_ENABLED=true` after the Paystack business transfer setup has
+been completed and verified. This setting also requires
+`PAYMENT_PROVIDER=PAYSTACK` and a configured `PAYSTACK_SECRET_KEY`. Apply the
+new database migration with `alembic upgrade head` before deploying the code.
+
 ## Create the first administrator
 
 Set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in the environment, then run `python -m scripts.bootstrap_admin`. This command creates an ADMIN only if no account with that email exists. It does not expose a public admin registration route. Use a one-time secret and rotate credentials after initial provisioning.

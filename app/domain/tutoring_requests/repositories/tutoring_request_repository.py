@@ -96,6 +96,14 @@ class TutoringRequestRepository:
             TutoringRequest.assigned_tutor_id == tutor_profile_id,
         )
 
+        # A broadcast request remains visible to all eligible matched tutors
+        # while the selected tutor and learner are negotiating their terms.
+        engaged_general_requests = and_(
+            TutoringRequest.status == TutoringRequestStatus.ACCEPTED,
+            TutoringRequest.is_general_request.is_(True),
+            TutoringRequest.engaged_tutor_id.is_not(None),
+        )
+
         result = await self.db.execute(
             select(TutoringRequest)
             .options(
@@ -108,6 +116,7 @@ class TutoringRequestRepository:
                     open_generic_requests,
                     open_direct_requests,
                     accepted_requests,
+                    engaged_general_requests,
                 )
             )
             .order_by(TutoringRequest.created_at.desc())

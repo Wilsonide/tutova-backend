@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     REQUIRED_TUTOR_VERIFICATION_TYPES: str = "IDENTITY,QUALIFICATION"
     PLATFORM_FEE_BPS: int = 0
     PAYMENT_PROVIDER: str = "NONE"
+    # Tutor disbursements remain disabled until the business payout account,
+    # transfer permissions and bank directory have been configured and tested.
+    PAYOUTS_ENABLED: bool = False
     PAYSTACK_SECRET_KEY: str = ""
     PAYSTACK_PUBLIC_KEY: str = ""
     PAYSTACK_BASE_URL: str = "https://api.paystack.co"
@@ -68,6 +71,13 @@ class Settings(BaseSettings):
     def validate_production_security(self):
         if self.PAYMENT_PROVIDER.upper() not in {"NONE", "PAYSTACK"}:
             raise ValueError("PAYMENT_PROVIDER must be NONE or PAYSTACK")
+        if self.PAYOUTS_ENABLED and (
+            self.PAYMENT_PROVIDER.upper() != "PAYSTACK"
+            or not self.PAYSTACK_SECRET_KEY.strip()
+        ):
+            raise ValueError(
+                "PAYOUTS_ENABLED requires PAYMENT_PROVIDER=PAYSTACK and a configured PAYSTACK_SECRET_KEY"
+            )
         if (
             self.PAYMENT_PROVIDER.upper() == "PAYSTACK"
             and not self.PAYSTACK_SECRET_KEY.strip()

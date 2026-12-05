@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, BackgroundTasks, Query, status
 
 from app.core.dependencies import DBSession, RequireBookingAdmin
 from app.domain.authentication.models.user import UserStatus
@@ -72,12 +72,33 @@ async def update_tutor_status(
     data: AdminTutorStatusUpdate,
     db: DBSession,
     admin: RequireBookingAdmin,
+    background_tasks: BackgroundTasks,
 ):
-    result = await AdminTutorService(db).update_tutor_status(
+    service = AdminTutorService(db)
+    previous = await service.get_tutor(user_id)
+    result = await service.update_tutor_status(
         user_id=user_id,
         new_status=data.status,
+        reason=data.reason,
     )
 
     await db.commit()
+
+    if (
+        data.status in {UserStatus.SUSPENDED, UserStatus.INACTIVE}
+        and (
+            previous.status != result.status
+            or previous.status_reason != result.status_reason
+        )
+    ):
+        from app.core.email_service import send_tutor_account_status_update
+
+        background_tasks.add_task(
+            send_tutor_account_status_update,
+            result.email,
+            f"{result.first_name} {result.last_name}".strip(),
+            data.status.value,
+            data.reason or "",
+        )
 
     return result

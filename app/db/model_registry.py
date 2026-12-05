@@ -15,6 +15,7 @@ from app.domain.payments.models.payout import (  # noqa: F401
     PaymentRefund,
     PayoutRecipient,
     TutorPayout,
+    BusinessPayoutConfiguration,
 )
 from app.domain.session_bookings.models.lesson_booking import (
     LessonBooking,
@@ -47,6 +48,7 @@ __all__ = [
     "PayoutRecipient",
     "TutorPayout",
     "PaymentRefund",
+    "BusinessPayoutConfiguration",
     "EmailVerificationToken",
     "RefreshSession",
     "PasswordResetToken",

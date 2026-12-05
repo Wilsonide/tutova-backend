@@ -2,7 +2,7 @@ import uuid
 import asyncio
 from urllib.parse import urlsplit
 from datetime import datetime, timezone, timedelta
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -484,7 +484,14 @@ class AgreementService:
         )
         return agreement
 
-    async def tutor_decide(self, user: User, agreement_id: uuid.UUID, decision: str, notes: str | None = None):
+    async def tutor_decide(
+        self,
+        user: User,
+        agreement_id: uuid.UUID,
+        decision: str,
+        notes: str | None = None,
+        background_tasks: BackgroundTasks | None = None,
+    ):
         tutor_id = await self.db.scalar(select(TutorProfile.id).where(TutorProfile.user_id == user.id))
         agreement = await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id == agreement_id).with_for_update())
         if agreement is None:
@@ -507,6 +514,14 @@ class AgreementService:
             await NotificationService(self.db).create(agreement.requester_user_id, NotificationType.BOOKING_DECLINED,
                 "Tutor cancelled schedule negotiation", "The tutor cancelled this tutoring arrangement before an agreement was reached.",
                 {"agreement_id": str(agreement.id), "booking_id": str(booking.id)})
+            if booking.tutoring_request_id:
+                from app.domain.tutoring_requests.services.tutoring_request_service import TutoringRequestService
+
+                await TutoringRequestService(self.db).reopen_after_failed_agreement(
+                    booking.tutoring_request_id,
+                    agreement.tutor_profile_id,
+                    background_tasks,
+                )
         elif decision == "ACCEPT":
             terms = agreement.terms or {}
             if not terms.get("lesson_days") or not terms.get("lesson_start_time") or not terms.get("lesson_end_time"):
@@ -608,7 +623,13 @@ class AgreementService:
         await self.db.refresh(agreement)
         return agreement
 
-    async def learner_decide(self,user:User,agreement_id:uuid.UUID,payload:AgreementLearnerDecision):
+    async def learner_decide(
+        self,
+        user: User,
+        agreement_id: uuid.UUID,
+        payload: AgreementLearnerDecision,
+        background_tasks: BackgroundTasks | None = None,
+    ):
         agreement=await self.db.scalar(select(TutoringAgreement).where(TutoringAgreement.id==agreement_id).with_for_update())
         if agreement is None: raise HTTPException(404,"Agreement not found.")
         if agreement.requester_user_id!=user.id: raise HTTPException(403,"You are not authorised to decide on this agreement.")
@@ -628,6 +649,14 @@ class AgreementService:
                 await notifications.create(tutor_profile.user_id, NotificationType.BOOKING_DECLINED,
                     "Learner cancelled schedule negotiation", "The parent/learner cancelled this tutoring arrangement before an agreement was reached.",
                     {"agreement_id": str(agreement.id), "booking_id": str(booking.id)})
+            if booking.tutoring_request_id:
+                from app.domain.tutoring_requests.services.tutoring_request_service import TutoringRequestService
+
+                await TutoringRequestService(self.db).reopen_after_failed_agreement(
+                    booking.tutoring_request_id,
+                    agreement.tutor_profile_id,
+                    background_tasks,
+                )
             paid_payment = await self.db.scalar(select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == PaymentStatus.PAID))
             if paid_payment is not None:
                 from app.domain.authentication.models.user import UserRole, UserStatus

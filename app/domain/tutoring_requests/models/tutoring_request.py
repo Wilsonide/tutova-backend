@@ -90,6 +90,19 @@ class TutoringRequest(
         index=True,
     )
 
+    # Distinguishes a broadcast request from a request sent to one chosen tutor.
+    is_general_request: Mapped[bool] = mapped_column(default=True, nullable=False)
+
+    # First tutor to express interest exclusively engages a general request
+    # while both parties discuss the tutoring terms.
+    engaged_tutor_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("tutor_profiles.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    engaged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     # Optional tutor selected by the requester.
     # This is not the assigned tutor until the tutor accepts.
     selected_tutor_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -131,4 +144,9 @@ class TutoringRequest(
     assigned_tutor = relationship(
         "TutorProfile",
         foreign_keys=[assigned_tutor_id],
+    )
+
+    engaged_tutor = relationship(
+        "TutorProfile",
+        foreign_keys=[engaged_tutor_id],
     )
