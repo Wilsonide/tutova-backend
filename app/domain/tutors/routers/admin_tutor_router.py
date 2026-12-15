@@ -85,11 +85,7 @@ async def update_tutor_status(
     await db.commit()
 
     if (
-        data.status in {UserStatus.SUSPENDED, UserStatus.INACTIVE}
-        and (
-            previous.status != result.status
-            or previous.status_reason != result.status_reason
-        )
+        previous.status != result.status
     ):
         from app.core.email_service import send_tutor_account_status_update
 
@@ -97,7 +93,7 @@ async def update_tutor_status(
             send_tutor_account_status_update,
             result.email,
             f"{result.first_name} {result.last_name}".strip(),
-            data.status.value,
+            result.status.value,
             data.reason or "",
         )
 

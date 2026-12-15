@@ -21,6 +21,9 @@ if not settings.DATABASE_URL.startswith("sqlite"):
         max_overflow=settings.DB_MAX_OVERFLOW,
         pool_timeout=settings.DB_POOL_TIMEOUT_SECONDS,
         pool_recycle=settings.DB_POOL_RECYCLE_SECONDS,
+        # Reuse recently active connections first, reducing churn under bursty
+        # request traffic while preserving the configured pool limits.
+        pool_use_lifo=True,
     )
 
 engine = create_async_engine(settings.DATABASE_URL, **engine_options)

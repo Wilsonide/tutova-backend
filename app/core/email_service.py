@@ -422,25 +422,39 @@ def send_tutor_account_status_update(
     account_status: str,
     reason: str,
 ) -> None:
-    """Explain an administrator-initiated tutor account restriction by email."""
-    status_label = "suspended" if account_status.upper() == "SUSPENDED" else "deactivated"
-    subject = (
-        "Important: your Tutova tutor account has been suspended"
-        if account_status.upper() == "SUSPENDED"
-        else "Important: your Tutova tutor account has been deactivated"
-    )
+    """Notify a tutor when an administrator changes their account status."""
+    normalized_status = account_status.upper()
+    if normalized_status == "SUSPENDED":
+        subject = "Important: your Tutova tutor account has been suspended"
+        message = (
+            "An administrator has suspended your Tutova tutor account. While this "
+            "status remains in place, you cannot access tutor-only opportunities "
+            "or receive new tutoring requests."
+        )
+    elif normalized_status == "INACTIVE":
+        subject = "Important: your Tutova tutor account has been deactivated"
+        message = (
+            "An administrator has deactivated your Tutova tutor account. While this "
+            "status remains in place, you cannot access tutor-only opportunities "
+            "or receive new tutoring requests."
+        )
+    else:
+        subject = "Your Tutova tutor account has been reactivated"
+        message = (
+            "An administrator has reactivated your Tutova tutor account. You can "
+            "sign in and access tutor opportunities available to your account, "
+            "subject to your verification status."
+        )
+
+    reason_text = f"\\n\\nReason provided by Tutova: {reason.strip()}" if reason.strip() else ""
     _send_email(
         recipient,
         subject,
         (
-            f"Hello {tutor_name or 'Tutor'},\n\n"
-            f"An administrator has {status_label} your Tutova tutor account. "
-            "While this status remains in place, you will not be able to access "
-            "tutor-only opportunities or receive new tutoring requests.\n\n"
-            f"Reason provided by Tutova: {reason.strip()}\n\n"
-            "If you believe this action was made in error or need clarification, "
-            "please contact hello@tutova.ng and include your registered email address.\n\n"
-            "Tutova takes account safety, learner protection and platform standards seriously.\n\n"
+            f"Hello {tutor_name or 'Tutor'},\\n\\n"
+            f"{message}{reason_text}\\n\\n"
+            "If you need clarification, please contact hello@tutova.ng and include "
+            "your registered email address.\\n\\n"
             "The Tutova Team"
         ),
     )
