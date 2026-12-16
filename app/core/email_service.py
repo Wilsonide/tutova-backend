@@ -342,6 +342,37 @@ def send_tutor_onboarding_reminder(
     )
 
 
+
+def send_tutor_verification_reminder(
+    recipient: str,
+    tutor_name: str,
+    verification_url: str,
+    reminder_number: int,
+) -> None:
+    """Remind a tutor with a complete profile to finish verification submission."""
+    subject = (
+        "Complete your Tutova tutor verification"
+        if reminder_number <= 1
+        else "Reminder: your Tutova verification is still incomplete"
+    )
+    _send_email(
+        recipient,
+        subject,
+        (
+            f"Hello {tutor_name or 'Tutor'},\\n\\n"
+            "Your Tutova tutor profile is complete, but the verification process "
+            "is still outstanding. Please sign in and submit any remaining "
+            "identification documents and required verification information. "
+            "Ensure that all documents are clear, valid and up to date.\\n\\n"
+            f"Complete your verification here: {verification_url}\\n\\n"
+            "Once submitted, our team will review your application and update "
+            "your verification status. If you have already submitted everything, "
+            "you can ignore this reminder.\\n\\n"
+            "For assistance, contact hello@tutova.ng.\\n\\n"
+            "The Tutova Team"
+        ),
+    )
+
 def send_agreement_update_email(
     recipient: str,
     recipient_name: str,

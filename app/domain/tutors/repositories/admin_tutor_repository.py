@@ -180,3 +180,42 @@ class AdminTutorRepository:
             .with_for_update()
         )
         return result.scalar_one_or_none()
+    def reminder_recipients_query(self, reminder_type: str, after_id=None, batch_size: int = 200):
+        """Select only the columns needed by bulk mail; never hydrate tutor profiles."""
+        query = (
+            select(User.id, User.email, User.first_name, User.last_name)
+            .outerjoin(TutorProfile, TutorProfile.user_id == User.id)
+            .outerjoin(TutorVerification, TutorVerification.tutor_user_id == User.id)
+            .where(User.role == UserRole.TUTOR, User.email.is_not(None))
+        )
+        if reminder_type == "incomplete_profiles":
+            query = query.where(not_(self.profile_complete_condition()))
+        else:
+            query = query.where(
+                self.profile_complete_condition(),
+                not_(self.ready_for_verification_condition()),
+                or_(
+                    TutorVerification.status.is_(None),
+                    TutorVerification.status != VerificationStatus.APPROVED,
+                ),
+            )
+        if after_id is not None:
+            query = query.where(User.id > after_id)
+        return query.order_by(User.id).limit(batch_size)
+
+    def reminder_recipients_count_query(self, reminder_type: str):
+        query = (
+            select(func.count(User.id))
+            .select_from(User)
+            .outerjoin(TutorProfile, TutorProfile.user_id == User.id)
+            .outerjoin(TutorVerification, TutorVerification.tutor_user_id == User.id)
+            .where(User.role == UserRole.TUTOR, User.email.is_not(None))
+        )
+        if reminder_type == "incomplete_profiles":
+            return query.where(not_(self.profile_complete_condition()))
+        return query.where(
+            self.profile_complete_condition(),
+            not_(self.ready_for_verification_condition()),
+            or_(TutorVerification.status.is_(None), TutorVerification.status != VerificationStatus.APPROVED),
+        )
+

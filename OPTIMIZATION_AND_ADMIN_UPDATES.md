@@ -7,3 +7,8 @@
 Validation performed:
 - Python compileall completed successfully.
 - Backend test suite: 34 passed.
+
+## Administrator-triggered tutor onboarding reminders (December 2026)
+- Added `POST /api/v1/admin/tutors/{user_id}/send-onboarding-reminder`.
+- Requires the existing administrator role dependency, verifies the target is a tutor with an incomplete profile, records reminder count and timestamp in the existing `tutor_onboarding_reminders` table, and queues the existing email template as a background task.
+- No schema migration is required. Existing scheduled reminder behaviour remains unchanged.

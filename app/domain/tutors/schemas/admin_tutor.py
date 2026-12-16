@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
@@ -73,3 +74,7 @@ class AdminTutorStatusUpdate(BaseModel):
             if not self.reason or not self.reason.strip():
                 raise ValueError("A reason is required when suspending or deactivating a tutor.")
         return self
+
+
+class BulkTutorReminderRequest(BaseModel):
+    reminder_type: Literal["incomplete_profiles", "incomplete_verification"]

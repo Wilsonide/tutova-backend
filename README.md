@@ -262,3 +262,25 @@ Vercel sends it as a bearer token to the protected
 `/api/v1/internal/tasks/tutor-onboarding-reminders` endpoint. The cron runs at
 09:00 UTC (10:00 WAT). Apply the latest Alembic migration before deploying the
 updated application.
+
+## Vercel deployment
+
+Deploy this project with **`backend` as the Vercel Root Directory**. The
+`api/index.py` module exports the FastAPI ASGI application and `vercel.json`
+rewrites incoming paths to that function. Dependencies are listed in
+`requirements.txt` for Vercel's Python runtime.
+
+After deployment, verify:
+
+- `/` returns the Tutova API welcome response.
+- `/health` returns `{"success": true, "status": "healthy"}`.
+- `/api/v1/health` returns the versioned API health response.
+- `/ready` checks the configured PostgreSQL connection; it will fail if the
+  production `DATABASE_URL` is missing or unreachable.
+
+Configure the production environment variables in Vercel for the **Production**
+environment (and Preview if needed). At minimum, set `ENVIRONMENT=production`,
+`DATABASE_URL`, a unique `JWT_SECRET_KEY` of at least 32 characters,
+`COOKIE_SECURE=true`, `FRONTEND_BASE_URL`, and `CORS_ORIGINS`. The production
+settings validator also requires the configured email-provider credentials.
+If Paystack is enabled, its production callback settings are required as well.
