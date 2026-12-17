@@ -103,6 +103,7 @@ class BookingResponse(BaseModel):
 
     # Display fields populated by list endpoints to avoid one API call per tutor.
     tutor_name: str | None = None
+    tutor_account_status: str | None = None
     tutor_profile_picture_url: str | None = None
     requester_name: str | None = None
     subject_name: str | None = None

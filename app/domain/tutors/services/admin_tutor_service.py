@@ -1,11 +1,15 @@
 import math
 import uuid
+from datetime import date
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cloudinary_service import get_tutor_profile_picture_url
 from app.domain.authentication.models.user import User, UserStatus
+from app.domain.session_bookings.models.monthly_arrangement import MonthlyArrangementStatus, MonthlyTutoringArrangement
+from app.domain.tutors.models.tutor_profile import TutorProfile
 from app.domain.tutors.repositories.admin_tutor_repository import (
     AdminTutorRepository,
 )
@@ -212,6 +216,44 @@ class AdminTutorService:
             )
 
         return self._build_response(row)
+
+
+    async def list_active_contracts(self, user_id: uuid.UUID) -> list[dict]:
+        """Return active paid tutoring contracts for a tutor, with requester details."""
+        result = await self.db.execute(
+            select(
+                MonthlyTutoringArrangement.id,
+                MonthlyTutoringArrangement.requester_user_id,
+                User.first_name,
+                User.last_name,
+                User.email,
+                MonthlyTutoringArrangement.period_start,
+                MonthlyTutoringArrangement.period_end,
+            )
+            .select_from(MonthlyTutoringArrangement)
+            .join(User, User.id == MonthlyTutoringArrangement.requester_user_id)
+            .join(
+                TutorProfile,
+                TutorProfile.id == MonthlyTutoringArrangement.tutor_profile_id,
+            )
+            .where(
+                TutorProfile.user_id == user_id,
+                MonthlyTutoringArrangement.status == MonthlyArrangementStatus.ACTIVE,
+                MonthlyTutoringArrangement.period_end >= date.today(),
+            )
+            .order_by(MonthlyTutoringArrangement.period_start.asc())
+        )
+        return [
+            {
+                "contract_id": row.id,
+                "requester_user_id": row.requester_user_id,
+                "requester_name": f"{row.first_name} {row.last_name}".strip(),
+                "requester_email": row.email,
+                "period_start": row.period_start,
+                "period_end": row.period_end,
+            }
+            for row in result.all()
+        ]
 
     async def update_tutor_status(
         self,

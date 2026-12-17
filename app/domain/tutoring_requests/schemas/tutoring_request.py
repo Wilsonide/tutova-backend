@@ -73,6 +73,9 @@ class TutoringRequestResponse(BaseModel):
     engaged_at: datetime | None = None
     is_general_request: bool = True
     selected_tutor_response: str | None = None
+    selected_tutor_status: str | None = None
+    assigned_tutor_status: str | None = None
+    tutor_name: str | None = None
 
     accepted_at: datetime | None
     created_at: datetime

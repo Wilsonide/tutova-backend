@@ -491,6 +491,41 @@ def send_tutor_account_status_update(
     )
 
 
+
+
+def send_tutor_status_change_to_learner(
+    recipient: str,
+    recipient_name: str,
+    tutor_name: str,
+    account_status: str,
+    reason: str,
+    contract_start: str,
+    contract_end: str,
+) -> None:
+    """Notify a contracted parent or learner when their tutor is restricted."""
+    normalized_status = account_status.upper()
+    status_label = "suspended" if normalized_status == "SUSPENDED" else "deactivated"
+    subject = f"Important Tutova update: {tutor_name}'s account has been {status_label}"
+    reason_text = f"\n\nReason provided by Tutova: {reason.strip()}" if reason and reason.strip() else ""
+    _send_email(
+        recipient,
+        subject,
+        (
+            f"Hello {recipient_name or 'there'},\n\n"
+            f"We are writing to let you know that {tutor_name}, who is currently "
+            f"contracted to provide tutoring through Tutova, has had their account "
+            f"{status_label} by our administration team.\n\n"
+            f"Your contract period is {contract_start} to {contract_end}. "
+            "While this account status remains in place, the tutor cannot access "
+            "Tutova's tutor services. Please do not arrange further lessons or "
+            "payments outside the platform. Our team will contact you about the "
+            "next steps for your existing arrangement.\n"
+            f"{reason_text}\n\n"
+            "If you need assistance, contact hello@tutova.ng.\n\n"
+            "The Tutova Team"
+        ),
+    )
+
 def send_new_matching_request_to_tutor(
     recipient: str,
     tutor_name: str,

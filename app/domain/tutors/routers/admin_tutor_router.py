@@ -75,6 +75,22 @@ async def send_bulk_tutor_reminders(
     }
 
 
+@router.get("/{user_id}/active-contracts")
+async def get_tutor_active_contracts(
+    user_id: uuid.UUID,
+    db: DBSession,
+    admin: RequireBookingAdmin,
+):
+    service = AdminTutorService(db)
+    tutor = await service.get_tutor(user_id)
+    contracts = await service.list_active_contracts(user_id)
+    return {
+        "tutor_name": f"{tutor.first_name} {tutor.last_name}".strip(),
+        "contracts": contracts,
+        "count": len(contracts),
+    }
+
+
 @router.get(
     "/{user_id}",
     response_model=AdminTutorResponse,
@@ -100,6 +116,27 @@ async def update_tutor_status(
 ):
     service = AdminTutorService(db)
     previous = await service.get_tutor(user_id)
+    active_contracts = []
+    if data.status in {UserStatus.SUSPENDED, UserStatus.INACTIVE} and previous.status != data.status:
+        active_contracts = await service.list_active_contracts(user_id)
+        if active_contracts and not data.confirm_active_contracts:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": "This tutor has active tutoring contracts. Confirm that you want to continue.",
+                    "active_contracts": [
+                        {
+                            "contract_id": str(item["contract_id"]),
+                            "requester_user_id": str(item["requester_user_id"]),
+                            "requester_name": item["requester_name"],
+                            "period_start": item["period_start"].isoformat(),
+                            "period_end": item["period_end"].isoformat(),
+                        }
+                        for item in active_contracts
+                    ],
+                },
+            )
+
     result = await service.update_tutor_status(
         user_id=user_id,
         new_status=data.status,
@@ -108,9 +145,7 @@ async def update_tutor_status(
 
     await db.commit()
 
-    if (
-        previous.status != result.status
-    ):
+    if previous.status != result.status:
         from app.core.email_service import send_tutor_account_status_update
 
         background_tasks.add_task(
@@ -120,6 +155,25 @@ async def update_tutor_status(
             result.status.value,
             data.reason or "",
         )
+
+        if active_contracts and result.status in {UserStatus.SUSPENDED, UserStatus.INACTIVE}:
+            from app.core.email_service import send_tutor_status_change_to_learner
+
+            notified_requesters: set[uuid.UUID] = set()
+            for contract in active_contracts:
+                requester_id = contract["requester_user_id"]
+                if contract["requester_email"] and requester_id not in notified_requesters:
+                    notified_requesters.add(requester_id)
+                    background_tasks.add_task(
+                        send_tutor_status_change_to_learner,
+                        contract["requester_email"],
+                        contract["requester_name"],
+                        f"{result.first_name} {result.last_name}".strip(),
+                        result.status.value,
+                        data.reason or "",
+                        contract["period_start"].isoformat(),
+                        contract["period_end"].isoformat(),
+                    )
 
     return result
 

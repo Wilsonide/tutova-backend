@@ -555,6 +555,22 @@ class TutoringRequestService:
 
         for request in requests:
             response = TutoringRequestResponse.model_validate(request)
+            selected_user = request.selected_tutor.user if request.selected_tutor else None
+            assigned_user = request.assigned_tutor.user if request.assigned_tutor else None
+            visible_tutor = request.assigned_tutor or request.selected_tutor
+            visible_user = assigned_user or selected_user
+            response.tutor_name = (
+                f"{visible_user.first_name} {visible_user.last_name}".strip()
+                if visible_user else None
+            )
+            response.selected_tutor_status = (
+                getattr(selected_user.status, "value", selected_user.status)
+                if selected_user else None
+            )
+            response.assigned_tutor_status = (
+                getattr(assigned_user.status, "value", assigned_user.status)
+                if assigned_user else None
+            )
             if request.selected_tutor_id is not None:
                 tutor_response = response_by_pair.get(
                     (request.id, request.selected_tutor_id)

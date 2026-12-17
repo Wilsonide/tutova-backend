@@ -487,6 +487,11 @@ class BookingService:
                         if tutor_user is not None
                         else None
                     ),
+                    "tutor_account_status": (
+                        getattr(tutor_user.status, "value", tutor_user.status)
+                        if tutor_user is not None
+                        else None
+                    ),
                     "tutor_profile_picture_url": picture_url,
                     "requester_name": (
                         f"{requester.first_name} {requester.last_name}".strip()

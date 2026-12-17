@@ -64,6 +64,10 @@ class TutoringRequestRepository:
     ) -> list[TutoringRequest]:
         result = await self.db.execute(
             select(TutoringRequest)
+            .options(
+                selectinload(TutoringRequest.selected_tutor).selectinload(TutorProfile.user),
+                selectinload(TutoringRequest.assigned_tutor).selectinload(TutorProfile.user),
+            )
             .where(TutoringRequest.requester_user_id == requester_user_id)
             .order_by(TutoringRequest.created_at.desc())
         )

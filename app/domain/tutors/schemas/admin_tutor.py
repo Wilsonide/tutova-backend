@@ -67,6 +67,7 @@ class AdminTutorListResponse(BaseModel):
 class AdminTutorStatusUpdate(BaseModel):
     status: UserStatus = Field(...)
     reason: str | None = Field(default=None, min_length=5, max_length=1000)
+    confirm_active_contracts: bool = False
 
     @model_validator(mode="after")
     def require_reason_for_restrictions(self):
